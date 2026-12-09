@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import test from "node:test";
 import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import type { completeSimple } from "@earendil-works/pi-ai/compat";
+import { streamSimple as anthropicStreamSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
 import {
+	INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE,
 	INPROCESS_REVIEWER_FAILURE,
 	INPROCESS_REVIEWER_OUTPUT_MAX_BYTES,
+	INPROCESS_REVIEWER_SYSTEM_PROMPT,
+	classifyEmptyOutput,
 	runInProcessReviewer,
 	openCodeSessionAttributionHeaders,
 	type InProcessReviewerOutcome,
@@ -221,6 +227,11 @@ test("refuses when the reviewer attempts a tool call", async () => {
 	assert.equal(refused.code, INPROCESS_REVIEWER_FAILURE.TOOL_CALL_ATTEMPTED);
 });
 
+function withoutRunTiming(evidence: Record<string, unknown> | undefined): Record<string, unknown> {
+	const { durationMs, authDurationMs, completionDurationMs, ...facts } = evidence ?? {};
+	return facts;
+}
+
 test("refuses empty assistant text with safe completion evidence", async () => {
 	const assistant = assistantText("", { content: [], stopReason: "stop" });
 	const outcome = await runInProcessReviewer(baseRequest(), {
@@ -229,9 +240,12 @@ test("refuses empty assistant text with safe completion evidence", async () => {
 	});
 	const refused = expectRefused(outcome);
 	assert.equal(refused.code, INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT);
-	assert.deepEqual(refused.evidence, {
+	assert.deepEqual(withoutRunTiming(refused.evidence), {
+		phase: "completion", provider: "openai", requestedMaxTokens: 8192,
 		reviewerModel: "openai/gpt-5", stopReason: "stop",
+		cause: INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE.EMPTY_COMPLETION,
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		content: { blocks: 0, textBlocks: 0, thinkingBlocks: 0, textChars: 0, thinkingChars: 0 },
 	});
 });
@@ -249,8 +263,10 @@ test("empty-output diagnostics allowlist facts, not provider secrets, and comple
 	}));
 	assert.equal(refused.code, INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT);
 	assert.equal(calls.length, 1);
-	assert.deepEqual(refused.evidence, {
+	assert.deepEqual(withoutRunTiming(refused.evidence), {
+		phase: "completion", provider: "nan", requestedMaxTokens: 8192,
 		reviewerModel: "nan/deepseek-v4-flash", stopReason: "length",
+		cause: INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE.REASONING_EXHAUSTED_OUTPUT_BUDGET,
 		usage: { input: 12, output: 64, reasoning: 64, cacheRead: 0, cacheWrite: 0, totalTokens: 76 },
 		content: { blocks: 2, textBlocks: 1, thinkingBlocks: 1, textChars: 0, thinkingChars: 16 },
 	});
@@ -283,6 +299,113 @@ test("empty-output evidence does not invent usage or missing thinking lengths", 
 	assert.equal(refused.code, INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT);
 	assert.ok(!Object.hasOwn(refused.evidence!, "usage"));
 	assert.deepEqual(refused.evidence?.content, { blocks: 1, textBlocks: 0, thinkingBlocks: 1, textChars: 0 });
+});
+
+// gentle-ai#6095: an empty completion is attributed to whatever the completion
+// itself proves — the model's spent output budget, or a provider response with
+// no completion at all — instead of the generic "produced no text", which left
+// the recorded facts uninterpreted. None of these refusals infers a candidate
+// issue: a generation failure is a transport outcome, not a review finding.
+
+test("attributes an empty verdict to a reviewer model that spent its output budget on reasoning", async () => {
+	const model = fakeModel({ provider: "nan", id: "glm5.3", maxTokens: 16_384 });
+	const assistant = assistantText("", {
+		content: [{ type: "thinking", thinking: "x".repeat(74_755), thinkingSignature: "PRIVATE SIGNATURE" }],
+		stopReason: "length", errorMessage: "PRIVATE ERROR",
+		usage: { input: 901, output: 16_384, reasoning: 16_384, cacheRead: 0, cacheWrite: 0, totalTokens: 17_285 } as never,
+	});
+	const refused = expectRefused(await runInProcessReviewer(baseRequest({ thinking: "high", routingSource: "frozen session profile" }), {
+		registry: { ...fakeRegistry([model]), find: () => model }, complete: async () => assistant,
+	}));
+	assert.equal(refused.code, INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT);
+	assert.equal(refused.evidence?.cause, INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE.REASONING_EXHAUSTED_OUTPUT_BUDGET);
+	assert.match(refused.message, /^Reviewer model nan\/glm5\.3 exhausted its 16384-token output budget on reasoning before emitting a verdict for review-risk \(stopReason: length; output: 16384; reasoning: 16384\)\./);
+	// The remedy names the effort in effect and where it is set, so the operator edits the routing the reviewer actually read.
+	assert.match(refused.message, /Lower the reasoning effort for review-risk \(now high; routing from frozen session profile\), or route this lens to a reviewer model with a larger output ceiling\./);
+	assert.match(refused.message, /No candidate issue is inferred from this generation failure\./);
+	// The facts that make the attribution checkable stay in the record.
+	assert.equal(refused.evidence?.reviewerModel, "nan/glm5.3");
+	assert.equal(refused.evidence?.stopReason, "length");
+	assert.equal(refused.evidence?.requestedMaxTokens, 16_384, "a truncation is only interpretable next to the ceiling that was asked for (#1259)");
+	assert.deepEqual(refused.evidence?.usage, { input: 901, output: 16_384, reasoning: 16_384, cacheRead: 0, cacheWrite: 0, totalTokens: 17_285 });
+	assert.equal((refused.evidence?.content as Record<string, number>).textBlocks, 0);
+	assert.doesNotMatch(JSON.stringify(refused), /PRIVATE|Signature|errorMessage/);
+});
+
+// #1483 (Angelbyte96, pi-ai 1.8.0): the request carried max_tokens ≈ 393k, yet the
+// turn ended with `length` after ~44k reasoning tokens and no text. Reporting the
+// produced count as "its output budget" sends the operator to the wrong knob.
+test("a reviewer that exhausts its budget with no effort set is not told its effort is off", async () => {
+	const model = fakeModel({ provider: "nan", id: "glm5.3", maxTokens: 16_384 });
+	const assistant = assistantText("", {
+		content: [{ type: "thinking", thinking: "x".repeat(100) }], stopReason: "length",
+		usage: { input: 901, output: 16_384, reasoning: 16_384, cacheRead: 0, cacheWrite: 0, totalTokens: 17_285 } as never,
+	});
+	const refused = expectRefused(await runInProcessReviewer(baseRequest({ routingSource: "repository profile pin" }), {
+		registry: { ...fakeRegistry([model]), find: () => model }, complete: async () => assistant,
+	}));
+	assert.match(refused.message, /Lower the reasoning effort for review-risk \(none set, so the model's default applies; routing from repository profile pin\), or route this lens/);
+	assert.doesNotMatch(refused.message, /now off/);
+});
+
+test("names a provider stop below the requested output ceiling instead of claiming the budget was exhausted", async () => {
+	const model = fakeModel({ provider: "nan", id: "deepseek-v4-flash", maxTokens: 393_216, contextWindow: 1_000_000 });
+	const assistant = assistantText("", {
+		content: [{ type: "thinking", thinking: "x".repeat(1_000) }], stopReason: "length",
+		usage: { input: 14_077, output: 43_908, reasoning: 43_908, cacheRead: 0, cacheWrite: 0, totalTokens: 57_985 } as never,
+	});
+	const { complete } = capturingComplete(assistant);
+	const refused = expectRefused(await runInProcessReviewer(baseRequest({ routingKey: "review-reliability", thinking: "medium" }), {
+		registry: { ...fakeRegistry([model]), find: () => model }, complete,
+	}));
+	assert.equal(refused.code, INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT);
+	assert.equal(refused.evidence?.cause, INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE.REASONING_EXHAUSTED_OUTPUT_BUDGET);
+	assert.equal(refused.evidence?.requestedMaxTokens, 393_216);
+	assert.equal(refused.evidence?.reasoning, "medium");
+	assert.equal(
+		refused.message,
+		"Reviewer model nan/deepseek-v4-flash spent 43908 output tokens on reasoning and the provider stopped below the 393216-token output ceiling before emitting a verdict for review-reliability (stopReason: length; output: 43908; reasoning: 43908). Route this lens to another reviewer model or lower its reasoning effort (now medium). No candidate issue is inferred from this generation failure.",
+	);
+});
+
+test("attributes an empty completion with zero output tokens to the provider response", async () => {
+	const model = fakeModel({ provider: "nan", id: "glm5.3" });
+	const assistant = assistantText("", {
+		content: [], stopReason: "stop",
+		usage: { input: 901, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 901 } as never,
+	});
+	const refused = expectRefused(await runInProcessReviewer(baseRequest(), {
+		registry: { ...fakeRegistry([model]), find: () => model }, complete: async () => assistant,
+	}));
+	assert.equal(refused.code, INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT);
+	assert.equal(refused.evidence?.cause, INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE.EMPTY_COMPLETION);
+	assert.equal(
+		refused.message,
+		"The provider returned no completion for review-risk from reviewer model nan/glm5.3 (stopReason: stop; output: 0). Retry the slot. No candidate issue is inferred from this generation failure.",
+	);
+	assert.equal(refused.evidence?.reviewerModel, "nan/glm5.3");
+	assert.equal(refused.evidence?.stopReason, "stop");
+	assert.deepEqual(refused.evidence?.usage, { input: 901, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 901 });
+});
+
+test("keeps the generic empty-output refusal for shapes it cannot attribute", async () => {
+	const unattributed: Array<{ name: string; assistant: AssistantMessage }> = [
+		{ name: "length with no reasoning reported", assistant: assistantText("", { content: [], stopReason: "length", usage: { input: 5, output: 64, cacheRead: 0, cacheWrite: 0, totalTokens: 69 } as never }) },
+		{ name: "length with zero output tokens", assistant: assistantText("", { content: [], stopReason: "length", usage: { input: 5, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 5 } as never }) },
+		{ name: "stop with no usage reported", assistant: assistantText("", { content: [], stopReason: "stop", usage: undefined }) },
+		{ name: "partial reasoning below the budget", assistant: assistantText("", { content: [], stopReason: "length", usage: { input: 5, output: 64, reasoning: 63, cacheRead: 0, cacheWrite: 0, totalTokens: 69 } as never }) },
+		{ name: "unrecognized stop reason", assistant: assistantText("", { content: [], stopReason: "deferred" }) },
+	];
+	for (const { name, assistant } of unattributed) {
+		const refused = expectRefused(await runInProcessReviewer(baseRequest(), {
+			registry: fakeRegistry([fakeModel()]), complete: async () => assistant,
+		}));
+		assert.equal(refused.code, INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT, name);
+		assert.ok(!Object.hasOwn(refused.evidence!, "cause"), name);
+		assert.match(refused.message, /^Reviewer produced no text for review-risk \(stopReason: /, name);
+		assert.doesNotMatch(refused.message, /No candidate issue is inferred/, name);
+		assert.equal(classifyEmptyOutput(assistant), undefined, name);
+	}
 });
 
 test("refuses with PROVIDER_FAILED when the provider itself reports an aborted completion", async () => {
@@ -377,10 +500,176 @@ test("refuses with ABORTED when the provider resolves partial text after the cal
 });
 
 // ---------------------------------------------------------------------------
+// Host deadlines must settle even when an auth/provider implementation ignores
+// cancellation. The independent watchdog makes a broken implementation fail
+// without leaving this suite waiting indefinitely.
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	let reject!: (reason: unknown) => void;
+	const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+	return { promise, resolve, reject };
+}
+// Capture real timers before per-test mocks: a broken handshake must still
+// fail independently even while the reviewer deadline is driven manually.
+const watchdogSetTimeout = setTimeout;
+const watchdogClearTimeout = clearTimeout;
+async function bounded<T>(promise: Promise<T>): Promise<T> {
+	let timer: ReturnType<typeof setTimeout>;
+	try {
+		return await Promise.race([promise, new Promise<never>((_, reject) => {
+			timer = watchdogSetTimeout(() => reject(new Error("reviewer did not settle within the independent 250ms watchdog")), 250);
+		})]);
+	} finally { watchdogClearTimeout(timer!); }
+}
+
+test("host deadline bounds authentication that never resolves", async () => {
+	let completions = 0;
+	const outcome = await bounded(runInProcessReviewer(baseRequest({ timeoutMs: 15 }), {
+		registry: fakeRegistry([fakeModel()], async () => await new Promise(() => {})),
+		complete: (async () => { completions++; return assistantText("must not run"); }) as typeof completeSimple,
+	}));
+	assert.equal(expectRefused(outcome).code, INPROCESS_REVIEWER_FAILURE.TIMED_OUT);
+	assert.equal(completions, 0);
+});
+
+test("host deadline skips auth and dispatch for an already cancelled caller", async () => {
+	const caller = new AbortController(); caller.abort();
+	let authentications = 0, completions = 0;
+	const outcome = await runInProcessReviewer(baseRequest({ signal: caller.signal }), {
+		registry: fakeRegistry([fakeModel()], async () => { authentications++; return { ok: true, apiKey: "fixture" }; }),
+		complete: (async () => { completions++; return assistantText("must not run"); }) as typeof completeSimple,
+	});
+	assert.equal(expectRefused(outcome).code, INPROCESS_REVIEWER_FAILURE.ABORTED);
+	assert.equal(authentications, 0); assert.equal(completions, 0);
+});
+
+for (const stop of ["caller", "deadline"] as const) {
+	test(`host deadline does not dispatch after late authentication following ${stop}`, async () => {
+		const auth = deferred<Awaited<ReturnType<InProcessReviewerRegistry["getApiKeyAndHeaders"]>>>();
+		const caller = new AbortController();
+		let completions = 0;
+		const pending = runInProcessReviewer(baseRequest({ signal: caller.signal, timeoutMs: stop === "deadline" ? 15 : 30_000 }), {
+			registry: fakeRegistry([fakeModel()], () => auth.promise),
+			complete: (async () => { completions++; return assistantText("must not run"); }) as typeof completeSimple,
+		});
+		if (stop === "caller") caller.abort();
+		try {
+			const outcome = await bounded(pending);
+			assert.equal(expectRefused(outcome).code, stop === "caller" ? INPROCESS_REVIEWER_FAILURE.ABORTED : INPROCESS_REVIEWER_FAILURE.TIMED_OUT);
+		} finally { auth.resolve({ ok: true, apiKey: "fixture" }); }
+		await nextTurn();
+		assert.equal(completions, 0);
+	});
+}
+
+for (const composed of [false, true]) {
+	for (const late of ["fulfill", "reject"] as const) {
+		test(`host deadline settles non-cooperative ${composed ? "composed" : "compat"} completion and consumes late ${late}`, { timeout: 5_000 }, async t => {
+			let clock = 0;
+			t.mock.method(performance, "now", () => clock);
+			t.mock.timers.enable({ apis: ["setTimeout"] });
+			const completion = deferred<AssistantMessage>(), entered = deferred<void>();
+			const registry = fakeRegistry([fakeModel()]);
+			let calls = 0, providerSignal: AbortSignal | undefined;
+			const complete = (async (_model, _context, options) => { calls++; providerSignal = options?.signal; entered.resolve(); return await completion.promise; }) as typeof completeSimple;
+			if (composed) registry.getProvider = () => ({ streamSimple: (model, context, options) => ({ result: () => complete(model, context, options) }) });
+			const pending = runInProcessReviewer(baseRequest({ timeoutMs: 15 }), { registry, complete });
+			try {
+				// This test targets a completion already dispatched. Contention
+				// before auth/dispatch must not expire its deadline accidentally.
+				await bounded(entered.promise);
+				assert.equal(calls, 1);
+				clock = 15; t.mock.timers.tick(15);
+				const outcome = await bounded(pending);
+				assert.equal(expectRefused(outcome).code, INPROCESS_REVIEWER_FAILURE.TIMED_OUT);
+				assert.equal(providerSignal?.aborted, true); assert.equal(calls, 1);
+			} finally {
+				if (late === "fulfill" || calls === 0) completion.resolve(assistantText("late text must never be admitted"));
+				else completion.reject(new Error("late provider rejection must be consumed"));
+			}
+			await nextTurn();
+		});
+	}
+	test(`host deadline bounds caller cancellation of a non-cooperative ${composed ? "composed" : "compat"} completion`, async () => {
+		const completion = deferred<AssistantMessage>(), entered = deferred<void>();
+		const caller = new AbortController(), registry = fakeRegistry([fakeModel()]);
+		let providerSignal: AbortSignal | undefined;
+		const complete = (async (_model, _context, options) => { providerSignal = options?.signal; entered.resolve(); return await completion.promise; }) as typeof completeSimple;
+		if (composed) registry.getProvider = () => ({ streamSimple: (model, context, options) => ({ result: () => complete(model, context, options) }) });
+		const pending = runInProcessReviewer(baseRequest({ signal: caller.signal }), { registry, complete });
+		try {
+			await bounded(entered.promise);
+			caller.abort();
+			assert.equal(expectRefused(await bounded(pending)).code, INPROCESS_REVIEWER_FAILURE.ABORTED);
+			assert.equal(providerSignal?.aborted, true);
+			assert.equal(getEventListeners(caller.signal, "abort").length, 0);
+			assert.equal(getEventListeners(providerSignal!, "abort").length, 0);
+		} finally { caller.abort(); completion.resolve(assistantText("late text")); }
+		await nextTurn();
+	});
+}
+
+test("host deadline checks monotonic elapsed time after auth before the timer can run", async t => {
+	let clock = 0, calls = 0;
+	t.mock.method(performance, "now", () => clock);
+	const auth = deferred<Awaited<ReturnType<InProcessReviewerRegistry["getApiKeyAndHeaders"]>>>();
+	const pending = runInProcessReviewer(baseRequest({ timeoutMs: 100 }), {
+		registry: fakeRegistry([fakeModel()], () => auth.promise),
+		complete: (async () => { calls++; return assistantText("must not run"); }) as typeof completeSimple,
+	});
+	clock = 101;
+	auth.resolve({ ok: true, apiKey: "fixture" });
+	assert.equal(expectRefused(await bounded(pending)).code, INPROCESS_REVIEWER_FAILURE.TIMED_OUT);
+	assert.equal(calls, 0);
+});
+
+test("host deadline takes precedence when caller cancellation is observed after expiry", async t => {
+	let clock = 0;
+	t.mock.method(performance, "now", () => clock);
+	const caller = new AbortController();
+	const pending = runInProcessReviewer(baseRequest({ timeoutMs: 100, signal: caller.signal }), {
+		registry: fakeRegistry([fakeModel()], async () => await new Promise(() => {})), complete: unreachableComplete,
+	});
+	clock = 100;
+	caller.abort();
+	assert.equal(expectRefused(await bounded(pending)).code, INPROCESS_REVIEWER_FAILURE.TIMED_OUT);
+});
+
+test("host deadline removes its caller listener when authentication throws", async () => {
+	const caller = new AbortController(), expected = new Error("auth fixture");
+	await assert.rejects(runInProcessReviewer(baseRequest({ signal: caller.signal }), {
+		registry: fakeRegistry([fakeModel()], async () => { throw expected; }), complete: unreachableComplete,
+	}), error => error === expected);
+	assert.equal(getEventListeners(caller.signal, "abort").length, 0);
+});
+
+test("host deadline cleans caller/provider listeners and its timer after success", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const caller = new AbortController();
+	let providerSignal: AbortSignal | undefined;
+	const outcome = await runInProcessReviewer(baseRequest({ signal: caller.signal }), {
+		registry: fakeRegistry([fakeModel()]),
+		complete: (async (_model, _context, options) => { providerSignal = options?.signal; return assistantText("done"); }) as typeof completeSimple,
+	});
+	assert.equal(expectText(outcome).text, "done");
+	assert.equal(getEventListeners(caller.signal, "abort").length, 0);
+	assert.equal(getEventListeners(providerSignal!, "abort").length, 0);
+	t.mock.timers.tick(30_000);
+	assert.equal(providerSignal?.aborted, false, "a completed call must not retain a deadline timer");
+	caller.abort();
+	assert.equal(providerSignal?.aborted, false, "a completed call must detach its caller signal");
+});
+
 // Exact Context passed to complete
 // ---------------------------------------------------------------------------
 
-test("passes exactly one user message with the verbatim prompt, no systemPrompt, no tools", async () => {
+// #3522: with no system prompt, a bridge that puts an agent preset in front
+// (pi-claude-bridge's default `claude_code`) ran the reviewer as a tool-using
+// coding agent; the validator prompt's "when you can run commands" recipe
+// then drew prose instead of its JSON object. The fixed reviewer system
+// prompt states the completion's real conditions; the user message stays the
+// verbatim provider prompt.
+test("passes exactly one user message with the verbatim prompt, the fixed tool-less reviewer system prompt, no tools", async () => {
 	const { complete, calls } = capturingComplete(assistantText("looks fine"));
 	const prompt = Buffer.from("frozen prompt bytes", "utf8");
 	await runInProcessReviewer(baseRequest({ prompt }), {
@@ -390,9 +679,10 @@ test("passes exactly one user message with the verbatim prompt, no systemPrompt,
 	});
 	assert.equal(calls.length, 1);
 	assert.deepEqual(calls[0]!.context, {
+		systemPrompt: INPROCESS_REVIEWER_SYSTEM_PROMPT,
 		messages: [{ role: "user", content: [{ type: "text", text: "frozen prompt bytes" }], timestamp: 12_345 }],
 	});
-	assert.ok(!("systemPrompt" in calls[0]!.context));
+	assert.equal(INPROCESS_REVIEWER_SYSTEM_PROMPT, "You have no tools and cannot run commands. Answer only with what the user message asks for.");
 	assert.ok(!("tools" in calls[0]!.context));
 });
 
@@ -493,6 +783,70 @@ for (const dispatch of ["composed provider", "compatibility complete"] as const)
 // ---------------------------------------------------------------------------
 // Thinking mapping
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Output budget (S4: #1607, #1483, #1259)
+//
+// pi-ai already applies the model registry's own output ceiling and reserves
+// answer tokens under a thinking budget; the reviewer records that ceiling as
+// evidence and sends no second copy of it.
+// ---------------------------------------------------------------------------
+
+test("leaves the output ceiling to pi-ai at every thinking level and records it", async () => {
+	for (const thinking of [undefined, "off", "medium", "high", "max"] as const) {
+		const { complete, calls } = capturingComplete(assistantText("ok"));
+		const outcome = expectText(await runInProcessReviewer(baseRequest({ thinking }), {
+			registry: fakeRegistry([fakeModel({ maxTokens: 32_768 })]), complete,
+		}));
+		assert.equal(Object.hasOwn(calls[0]!.options!, "maxTokens"), false, String(thinking));
+		assert.equal(outcome.evidence?.requestedMaxTokens, 32_768, String(thinking));
+		const forwarded = thinking === undefined || thinking === "off" ? undefined : thinking;
+		assert.equal(calls[0]!.options?.reasoning, forwarded, String(thinking));
+		assert.equal(outcome.evidence?.reasoning, forwarded, String(thinking));
+		assert.equal(Object.hasOwn(outcome.evidence!, "reasoning"), forwarded !== undefined, String(thinking));
+	}
+});
+
+test("a model without a usable output ceiling records no ceiling", async () => {
+	for (const maxTokens of [undefined, 0, -1, 1.5, NaN]) {
+		const { complete } = capturingComplete(assistantText("ok"));
+		const outcome = expectText(await runInProcessReviewer(baseRequest({ thinking: "high" }), {
+			registry: fakeRegistry([fakeModel({ maxTokens: maxTokens as never })]), complete,
+		}));
+		assert.equal(Object.hasOwn(outcome.evidence!, "requestedMaxTokens"), false, String(maxTokens));
+	}
+});
+
+test("a truncated completion with text keeps stopReason length next to the requested ceiling in evidence", async () => {
+	const outcome = expectText(await runInProcessReviewer(baseRequest({ thinking: "high" }), {
+		registry: fakeRegistry([fakeModel({ maxTokens: 16_384 })]),
+		complete: async () => assistantText("{\"review_result\":", { stopReason: "length" }),
+	}));
+	assert.equal(outcome.evidence?.stopReason, "length");
+	assert.equal(outcome.evidence?.requestedMaxTokens, 16_384);
+	assert.equal(outcome.evidence?.reasoning, "high");
+});
+
+test("at thinking:high the pi-ai Anthropic transport applies the model ceiling and keeps a non-empty answer budget under it", async () => {
+	const model = fakeModel({ provider: "anthropic", api: "anthropic-messages", id: "claude-fixture", baseUrl: "https://anthropic.invalid", maxTokens: 16_384, contextWindow: 200_000 });
+	const bodies: Array<Record<string, any>> = [];
+	const fetch = (async (_url: unknown, init?: { body?: unknown }) => {
+		bodies.push(JSON.parse(String(init?.body)));
+		return new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "fixture stop" } }), { status: 400, headers: { "content-type": "application/json" } });
+	}) as typeof globalThis.fetch;
+	const outcome = await runInProcessReviewer(baseRequest({ selection: "anthropic/claude-fixture", thinking: "high" }), {
+		registry: { ...fakeRegistry([model]), getProvider: () => ({ streamSimple: (m, c, o) => anthropicStreamSimple(m as Model<"anthropic-messages">, c as Parameters<typeof anthropicStreamSimple>[1], { ...o, fetch, maxRetries: 0 }) }) },
+		complete: unreachableComplete,
+	});
+	assert.equal(expectRefused(outcome).code, INPROCESS_REVIEWER_FAILURE.PROVIDER_FAILED);
+	assert.equal(bodies.length, 1);
+	const [body] = bodies;
+	assert.equal(body!.max_tokens, 16_384);
+	assert.equal(body!.thinking?.type, "enabled");
+	assert.ok(body!.thinking.budget_tokens > 0);
+	assert.ok(body!.max_tokens - body!.thinking.budget_tokens >= 1024, "reasoning must not be able to consume the whole ceiling");
+	assert.equal(outcome.evidence?.requestedMaxTokens, 16_384);
+});
 
 test("omits reasoning when thinking is off (or omitted)", async () => {
 	const { complete, calls } = capturingComplete(assistantText("ok"));
@@ -699,6 +1053,7 @@ test("forwards the same context and options to the composed provider as to deps.
 	});
 	expectText(outcome);
 	assert.deepEqual(calls[0]!.context, {
+		systemPrompt: INPROCESS_REVIEWER_SYSTEM_PROMPT,
 		messages: [{ role: "user", content: [{ type: "text", text: "frozen prompt bytes" }], timestamp: 12_345 }],
 	});
 	assert.equal(calls[0]!.options?.apiKey, "test-key", "registry-resolved credentials still travel on options");
@@ -713,7 +1068,7 @@ test("refuses instead of falling back when getProvider returns undefined for a m
 	const refused = expectRefused(outcome);
 	assert.equal(refused.code, INPROCESS_REVIEWER_FAILURE.MODEL_NOT_FOUND);
 	assert.match(refused.message, /review-risk/);
-	assert.deepEqual(refused.evidence, { provider: "openai", api: "openai-responses" }, "the evidence separates this cause from a plain unresolved selection");
+	assert.deepEqual(withoutRunTiming(refused.evidence), { provider: "openai", api: "openai-responses", reviewerModel: "openai/gpt-5", phase: "configuration" }, "the evidence separates this cause from a plain unresolved selection");
 });
 
 // ---------------------------------------------------------------------------
@@ -833,7 +1188,9 @@ for (const transport of ["sse", "websocket", "websocket-cached", "auto", undefin
 				streamSimple: (model, context, options) => ({ result: () => captured.complete(model, context, options) }),
 			});
 			const outcome = await runInProcessReviewer(baseRequest({ transport }), { registry, complete: captured.complete });
-			assert.deepEqual(outcome, { kind: "text", text: "review result", reviewerModel: "openai/gpt-5" });
+			const { evidence, ...completion } = outcome;
+			assert.deepEqual(completion, { kind: "text", text: "review result", reviewerModel: "openai/gpt-5" });
+			assert.equal(evidence?.phase, "completion");
 			assert.equal(captured.calls.length, 1);
 			assert.equal(captured.calls[0]!.options?.transport, transport);
 			assert.equal(Object.hasOwn(captured.calls[0]!.options!, "transport"), transport !== undefined);

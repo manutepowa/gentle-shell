@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { Socket } from "node:net";
 import test from "node:test";
-import { FIXED_WINDOWS_POWERSHELL, WindowsActiveSessionClient, WindowsActiveSessionListener, WindowsSessionPresenceRegistry, WindowsSessionTransportHost, parseWindowsHostFrame, parseWindowsHostNotification } from "../lib/windows-session-transport.ts";
+import { FIXED_WINDOWS_POWERSHELL, WindowsActiveSessionClient, WindowsActiveSessionListener, WindowsSessionPresenceRegistry, WindowsSessionTransportHost, isWindowsSessionBootstrapDiagnosticCode, parseWindowsHostFrame, parseWindowsHostNotification } from "../lib/windows-session-transport.ts";
 import type { PresenceRecord } from "../lib/agents-session-transport.ts";
 
 class FakeTransportChild extends EventEmitter {
@@ -751,4 +751,210 @@ test("Windows host late guards prevent unhandled errors without external error l
 	assert.equal(child.stdin.listenerCount("error"), 0);
 	assert.equal(child.stdout.listenerCount("error"), 0);
 	assert.equal(child.stderr.listenerCount("error"), 0);
+});
+
+test("Windows host classifies known bootstrap stderr markers into sanitized codes and drops unknown lines", async () => {
+	const cases: Array<{ chunks: string[]; expected: string[] }> = [
+		// Split across chunks with a CRLF terminator, as Console.Error.WriteLine writes on Windows.
+		{ chunks: ['{"kind":"windows-session-bootstrap-diagnostic","category":"comp', 'iler","compilerCodes":["CS1001"],"reason":"source-code-error","languageMode":"full"}\r\n'], expected: ["diagnostic-compiler"] },
+		{ chunks: ['{"kind":"windows-session-bootstrap-rejection","stage":"transport-assert-owned","ntstatus":3221225524}\n'], expected: ["rejection-transport-assert-owned"] },
+		// Unknown, private, malformed, and oversized lines are consumed and dropped; only the first known marker is reported.
+		{ chunks: [
+			"plain stderr C:\\Users\\secret\\token\n",
+			'{"kind":"windows-session-bootstrap-rejection","stage":"transport-assert-owned","ntstatus":0,"sid":"S-1-5-18"}\n',
+			'{"kind":"windows-session-bootstrap-rejection","stage":"SECRET","ntstatus":null}\n',
+			'{"kind":"windows-session-bootstrap-diagnostic","category":"other","compilerCodes":[],"reason":"unknown"}\n',
+			`${"x".repeat(20_000)}`, '{"kind":"windows-session-bootstrap-rejection","stage":"volume-open","ntstatus":null}\n',
+			'{"kind":"windows-session-bootstrap-diagnostic","category":"security","compilerCodes":[],"reason":"unknown","languageMode":"constrained"}\n',
+			'{"kind":"windows-session-bootstrap-rejection","stage":"ancestor-open","ntstatus":null}\n',
+		], expected: ["diagnostic-security"] },
+		{ chunks: ["unrelated warning\n", "{}\n"], expected: [] },
+	];
+	for (const { chunks, expected } of cases) {
+		const child = new FakeTransportChild();
+		const codes: string[] = [];
+		const host = new WindowsSessionTransportHost({ spawnProcess: () => child as never, onBootstrapDiagnostic: (code) => { codes.push(code); return undefined; } });
+		const starting = host.start();
+		assert.equal(child.stderr.listenerCount("data"), 1, "stderr stays consumed by the host");
+		for (const chunk of chunks) child.stderr.emit("data", Buffer.from(chunk));
+		assert.deepEqual(codes, expected);
+		assert.equal(host.bootstrapDiagnostic, expected[0] ?? null);
+		child.stdout.emit("data", Buffer.from('{"requestId":"start-1","ok":true,"result":{"state":"partial"}}\n'));
+		await starting;
+		child.emit("exit", 1, null);
+		child.emit("close", 1, null);
+		assert.equal(child.stderr.listenerCount("data"), 0, "the owned stderr data listener is disposed with the child");
+	}
+	// A throwing observer never disturbs the helper.
+	const child = new FakeTransportChild();
+	const host = new WindowsSessionTransportHost({ spawnProcess: () => child as never, onBootstrapDiagnostic: () => { throw new Error("observer"); } });
+	const starting = host.start();
+	assert.doesNotThrow(() => child.stderr.emit("data", Buffer.from('{"kind":"windows-session-bootstrap-rejection","stage":"unknown","ntstatus":null}\n')));
+	child.stdout.emit("data", Buffer.from('{"requestId":"start-1","ok":true,"result":{"state":"partial"}}\n'));
+	await starting;
+	assert.equal(host.bootstrapDiagnostic, "rejection-unknown");
+	child.emit("exit", 1, null);
+	child.emit("close", 1, null);
+});
+
+test("Windows host reports disabled PowerShell scripts from chunked startup stderr even after exit", async () => {
+	const child = new FakeTransportChild();
+	const codes: string[] = [];
+	const launches: unknown[][] = [];
+	const host = new WindowsSessionTransportHost({
+		runtimeScript: "C:\\fixture\\transport.ps1",
+		spawnProcess: (...args) => { launches.push(args); return child as never; },
+		onBootstrapDiagnostic: (code) => { if (isWindowsSessionBootstrapDiagnosticCode(code)) codes.push(code); return undefined; },
+	});
+	const starting = host.start();
+	child.stderr.emit("data", Buffer.from("File C:\\fixture\\transport.ps1 cannot be loaded because running scr"));
+	child.emit("exit", 1, null);
+	const closing = host.close();
+	await assert.rejects(starting, { message: "Windows transport host exited" });
+	assert.deepEqual(codes, []);
+	child.stderr.emit("data", Buffer.from("ipts is disabled on this system. For more information, see about_Execution_Policies.\r"));
+	assert.deepEqual(codes, []);
+	child.stderr.emit("data", Buffer.from("\n    + FullyQualifiedErrorId : UnauthorizedAccess\r\n"));
+	child.emit("close", 1, null);
+	await closing;
+	assert.deepEqual(codes, ["diagnostic-powershell-scripts-disabled"]);
+	assert.equal(host.bootstrapDiagnostic, "diagnostic-powershell-scripts-disabled");
+	assert.equal(host.lastStartupMarker, null);
+	assert.deepEqual(launches, [[FIXED_WINDOWS_POWERSHELL, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "C:\\fixture\\transport.ps1"], { shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] }]]);
+	assert.deepEqual(child.lines, ['{"requestId":"start-1","operation":"start"}\n']);
+	assert.equal(child.stdin.endCalls, 1);
+	assert.equal(child.killCalls, 0);
+	assert.equal(child.stderr.listenerCount("data"), 0);
+});
+
+test("Windows host ignores generic PowerShell access errors and disabled-script text after script entry", async () => {
+	const child = new FakeTransportChild();
+	const codes: string[] = [];
+	const host = new WindowsSessionTransportHost({ spawnProcess: () => child as never, onBootstrapDiagnostic: (code) => { codes.push(code); return undefined; } });
+	const starting = host.start();
+	child.stderr.emit("data", Buffer.from("Access to the path is denied.\r\n    + FullyQualifiedErrorId : UnauthorizedAccess\r\n"));
+	assert.deepEqual(codes, []);
+	child.stdout.emit("data", Buffer.from('{"event":"startup-marker","marker":"script-entered"}\n'));
+	child.stderr.emit("data", Buffer.from("File C:\\fixture\\transport.ps1 cannot be loaded because running scripts is disabled on this system.\r\n"));
+	child.stdout.emit("data", Buffer.from('{"requestId":"start-1","ok":true,"result":{"state":"partial"}}\n'));
+	await starting;
+	child.emit("exit", 1, null);
+	child.emit("close", 1, null);
+	assert.equal(host.lastStartupMarker, "script-entered");
+	assert.deepEqual(codes, []);
+	assert.equal(host.bootstrapDiagnostic, null);
+});
+
+const spanishPolicyRefusal = "No se puede cargar el archivo C:\\fixture\\transport.ps1 porque la ejecución de scripts está deshabilitada en este sistema. Para obtener más información, consulta el tema about_Execution_Policies en https:/go.microsoft.com/fwlink/?LinkID=135170.";
+
+test("Windows host classifies a localized scripts-disabled refusal through the help-topic token before script entry", async () => {
+	const child = new FakeTransportChild();
+	const codes: string[] = [];
+	const host = new WindowsSessionTransportHost({ spawnProcess: () => child as never, onBootstrapDiagnostic: (code) => { codes.push(code); return undefined; } });
+	const starting = host.start();
+	child.stderr.emit("data", Buffer.from(`${spanishPolicyRefusal}\r\n`));
+	assert.deepEqual(codes, ["diagnostic-powershell-scripts-disabled"]);
+	assert.equal(host.bootstrapDiagnostic, "diagnostic-powershell-scripts-disabled");
+	child.emit("exit", 1, null);
+	child.emit("close", 1, null);
+	await assert.rejects(starting, { message: "Windows transport host exited" });
+});
+
+test("Windows host ignores the localized refusal after script entry and access errors without the help-topic token", async () => {
+	const child = new FakeTransportChild();
+	const codes: string[] = [];
+	const host = new WindowsSessionTransportHost({ spawnProcess: () => child as never, onBootstrapDiagnostic: (code) => { codes.push(code); return undefined; } });
+	const starting = host.start();
+	child.stderr.emit("data", Buffer.from("    + FullyQualifiedErrorId : UnauthorizedAccess\r\n"));
+	assert.deepEqual(codes, []);
+	child.stdout.emit("data", Buffer.from('{"event":"startup-marker","marker":"script-entered"}\n'));
+	child.stderr.emit("data", Buffer.from(`${spanishPolicyRefusal}\r\n`));
+	child.stdout.emit("data", Buffer.from('{"requestId":"start-1","ok":true,"result":{"state":"partial"}}\n'));
+	await starting;
+	child.emit("exit", 1, null);
+	child.emit("close", 1, null);
+	assert.deepEqual(codes, []);
+	assert.equal(host.bootstrapDiagnostic, null);
+});
+
+const startBootstrapHost = async (child: FakeTransportChild = new FakeTransportChild()) => {
+	const codes: string[] = [];
+	const host = new WindowsSessionTransportHost({ spawnProcess: () => child as never, onBootstrapDiagnostic: (code) => { codes.push(code); return undefined; } });
+	const starting = host.start();
+	const finish = async () => {
+		child.stdout.emit("data", Buffer.from('{"requestId":"start-1","ok":true,"result":{"state":"partial"}}\n'));
+		await starting;
+		child.emit("exit", 1, null);
+		child.emit("close", 1, null);
+	};
+	return { child, host, codes, finish };
+};
+
+test("Windows bootstrap stderr classifier rejects prototype keys, case variants, and extra or missing keys", async () => {
+	const { child, host, codes, finish } = await startBootstrapHost();
+	for (const line of [
+		'{"kind":"windows-session-bootstrap-rejection","stage":"constructor","ntstatus":null}',
+		'{"kind":"windows-session-bootstrap-rejection","stage":"toString","ntstatus":null}',
+		'{"kind":"windows-session-bootstrap-rejection","stage":"unknown","ntstatus":null,"__proto__":{}}',
+		'{"kind":"windows-session-bootstrap-diagnostic","category":"__proto__","compilerCodes":[],"reason":"unknown","languageMode":"full"}',
+		'{"kind":"Windows-Session-Bootstrap-Rejection","stage":"unknown","ntstatus":null}',
+		'{"kind":"windows-session-bootstrap-rejection","stage":"Unknown","ntstatus":null}',
+		'{"kind":"windows-session-bootstrap-diagnostic","category":"Compiler","compilerCodes":[],"reason":"unknown","languageMode":"full"}',
+		'{"kind":"windows-session-bootstrap-rejection","stage":"unknown","ntstatus":null,"extra":1}',
+		'{"kind":"windows-session-bootstrap-rejection","stage":"unknown"}',
+		'{"kind":"windows-session-bootstrap-diagnostic","category":"other","compilerCodes":[],"reason":"unknown","languageMode":"full","extra":1}',
+		'["windows-session-bootstrap-rejection"]',
+		"null",
+	]) child.stderr.emit("data", Buffer.from(`${line}\n`));
+	assert.deepEqual(codes, []);
+	assert.equal(host.bootstrapDiagnostic, null);
+	child.stderr.emit("data", Buffer.from('{"kind":"windows-session-bootstrap-rejection","stage":"routing-open","ntstatus":null}\n'));
+	assert.deepEqual(codes, ["rejection-routing-open"]);
+	await finish();
+});
+
+test("Windows bootstrap stderr classifier accepts a 16384-byte line, drops 16385 bytes, and resets overflow across chunks", async () => {
+	const marker = '{"kind":"windows-session-bootstrap-rejection","stage":"volume-open","ntstatus":null}';
+	const padded = (bytes: number) => marker + " ".repeat(bytes - Buffer.byteLength(marker));
+	const exact = await startBootstrapHost();
+	exact.child.stderr.emit("data", Buffer.from(`${padded(16_384)}\n`));
+	assert.deepEqual(exact.codes, ["rejection-volume-open"]);
+	await exact.finish();
+	const over = await startBootstrapHost();
+	over.child.stderr.emit("data", Buffer.from(`${padded(16_385)}\n`));
+	assert.deepEqual(over.codes, []);
+	over.child.stderr.emit("data", Buffer.from('{"kind":"windows-session-bootstrap-rejection","stage":"ancestor-open","ntstatus":null}\n'));
+	assert.deepEqual(over.codes, ["rejection-ancestor-open"], "the next line is classified after an oversized one");
+	await over.finish();
+	const split = await startBootstrapHost();
+	split.child.stderr.emit("data", Buffer.from(" ".repeat(10_000)));
+	split.child.stderr.emit("data", Buffer.from(" ".repeat(7_000)));
+	// The tail of an overflowed line is dropped even when it looks like a marker.
+	split.child.stderr.emit("data", Buffer.from(`${marker}\n`));
+	assert.deepEqual(split.codes, []);
+	split.child.stderr.emit("data", Buffer.from('{"kind":"windows-session-bootstrap-rejection","stage":"presence-assert-owned","ntstatus":null}\n'));
+	assert.deepEqual(split.codes, ["rejection-presence-assert-owned"], "overflow resets at the next newline");
+	await split.finish();
+});
+
+test("Windows bootstrap stderr classifier ignores non-Buffer chunks without disturbing the helper", async () => {
+	const { child, host, codes, finish } = await startBootstrapHost();
+	assert.doesNotThrow(() => child.stderr.emit("data", '{"kind":"windows-session-bootstrap-rejection","stage":"unknown","ntstatus":null}\n' as never));
+	assert.deepEqual(codes, []);
+	assert.equal(host.bootstrapDiagnostic, null);
+	child.stderr.emit("data", Buffer.from('{"kind":"windows-session-bootstrap-diagnostic","category":"type-load","compilerCodes":[],"reason":"unknown","languageMode":"full"}\n'));
+	assert.deepEqual(codes, ["diagnostic-type-load"]);
+	await finish();
+});
+
+test("Windows bootstrap stderr listeners do not accumulate across repeated host create and close", async () => {
+	const child = new FakeTransportChild();
+	for (let index = 0; index < 5; index++) {
+		const { finish } = await startBootstrapHost(child);
+		assert.equal(child.stderr.listenerCount("data"), 1);
+		await finish();
+		assert.equal(child.stderr.listenerCount("data"), 0);
+		assert.equal(child.stderr.listenerCount("error"), 0);
+		assert.equal(child.stdout.listenerCount("data"), 0);
+	}
 });

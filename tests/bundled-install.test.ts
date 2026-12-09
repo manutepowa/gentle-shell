@@ -4,6 +4,7 @@ import { chmodSync, existsSync, rmSync, lstatSync, mkdirSync, mkdtempSync, readF
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, win32 } from "node:path";
+import * as bundled from "../scripts/bundled-install.mjs";
 import test, { after, type TestContext } from "node:test";
 import { crc32, gzipSync } from "node:zlib";
 import { activateVersion, activeVersion, applyPathEntry, claimPrefix, prefixRoot, distributionFiles, engramExecutable, ensureEngram, ensureLauncher, ensureRuntime, ensureUv, filterNpmrc, installMusicPlayer, installedMusicPlayer, installVersion, nodeExecutable, uvExecutable,
@@ -17,7 +18,7 @@ const posixTest = (name: string, fn: (t: TestContext) => void | Promise<void>) =
 const NODE = "24.21.0";
 const PNPM = "11.1.1";
 const NPM = "11.19.0";
-const ENGRAM = "3.5.2";
+const ENGRAM = "3.7.2";
 
 // Every temporary home this file creates is removed when the file's tests end.
 const roots: string[] = [];
@@ -735,6 +736,92 @@ posixTest("pruneVersions deletes nothing while current names a version that is n
 	assert.deepEqual(readdirSync(layout.versions).sort(), ["4.0.0-1.0.0", "4.1.0-1.0.1", "4.2.0-1.0.2"]);
 });
 
+function deadPid() {
+	return spawnSync(process.execPath, ["-e", ""]).pid as number;
+}
+async function threeVersions() {
+	const { layout } = claimed();
+	await installed(layout, [["4.0.0", "1.0.0"], ["4.1.0", "1.0.1"], ["4.2.0", "1.0.2"]]);
+	return layout;
+}
+
+posixTest("pruneVersions keeps a version a live process holds and prunes it once the holder is gone", async () => {
+	const layout = await threeVersions();
+	const release = bundled.holdVersion(layout, "4.0.0-1.0.0");
+	for (const id of ["4.0.0-1.0.0", "4.1.0-1.0.1", "4.2.0-1.0.2"]) activateVersion(layout, id);
+	assert.deepEqual(pruneVersions(layout), []);
+	assert.ok(existsSync(join(layout.versions, "4.0.0-1.0.0")));
+	release();
+	assert.deepEqual(pruneVersions(layout), ["4.0.0-1.0.0"]);
+});
+
+posixTest("pruneVersions ignores and cleans a lease whose process is gone", async () => {
+	const layout = await threeVersions();
+	bundled.holdVersion(layout, "4.0.0-1.0.0", { pid: deadPid() });
+	for (const id of ["4.0.0-1.0.0", "4.1.0-1.0.1", "4.2.0-1.0.2"]) activateVersion(layout, id);
+	assert.deepEqual(pruneVersions(layout), ["4.0.0-1.0.0"]);
+	assert.deepEqual(readdirSync(join(layout.versions, ".leases")), []);
+});
+
+posixTest("a lease release that cannot remove its file does not throw and leaves it for a later prune", async () => {
+	const layout = await threeVersions();
+	const release = bundled.holdVersion(layout, "4.0.0-1.0.0");
+	const lease = join(layout.versions, ".leases", `4.0.0-1.0.0.${process.pid}`);
+	rmSync(lease);
+	mkdirSync(join(lease, "blocker"), { recursive: true });
+	assert.doesNotThrow(release);
+	assert.ok(existsSync(lease));
+});
+
+async function pointerLayout() {
+	const { layout } = claimed();
+	const pointer = { ...layout, currentKind: "pointer" };
+	await installed(pointer, [["4.0.0", "1.0.0"]]);
+	return pointer;
+}
+const locked = (code: string, failures: number) => {
+	const calls = { count: 0 };
+	const rename = (from: string, to: string) => {
+		calls.count += 1;
+		if (calls.count <= failures) throw Object.assign(new Error(code), { code });
+		renameSync(from, to);
+	};
+	return { calls, rename };
+};
+
+posixTest("activateVersion retries a transient Windows lock on the current swap synchronously", async () => {
+	const pointer = await pointerLayout();
+	const { calls, rename } = locked("EPERM", 1);
+	activateVersion(pointer, "4.0.0-1.0.0", { platform: "win32", rename, delays: [1] });
+	assert.equal(calls.count, 2);
+	assert.equal(activeVersion(pointer), "4.0.0-1.0.0");
+});
+
+posixTest("activateVersion throws synchronously on a non-transient rename error", async () => {
+	const pointer = await pointerLayout();
+	const { calls, rename } = locked("ENOSPC", 5);
+	assert.throws(() => activateVersion(pointer, "4.0.0-1.0.0", { platform: "win32", rename, delays: [1, 1] }), { code: "ENOSPC" });
+	assert.equal(calls.count, 1);
+});
+
+posixTest("a lock that outlasts the retry budget throws EPERM and leaves no temp file", async () => {
+	const pointer = await pointerLayout();
+	const { calls, rename } = locked("EPERM", 99);
+	assert.throws(() => activateVersion(pointer, "4.0.0-1.0.0", { platform: "win32", rename, delays: [1, 1] }), { code: "EPERM" });
+	assert.equal(calls.count, 3);
+	assert.deepEqual(readdirSync(pointer.root).filter((name) => name.startsWith(".current")), []);
+});
+
+posixTest("an old-style synchronous caller of ensureLauncher observes the conflicting launcher throw", () => {
+	const { layout } = claimed();
+	mkdirSync(layout.bin, { recursive: true });
+	writeFileSync(layout.launcher, "user file");
+	let observed: unknown;
+	try { bundled.ensureLauncher(layout); } catch (error) { observed = error; }
+	assert.match(String((observed as Error)?.message), /Conflicting launcher/);
+	assert.equal(readFileSync(layout.launcher, "utf8"), "user file");
+});
+
 posixTest("activateVersion never replaces a current that is not ours and writes a pointer file on Windows layouts", async () => {
 	const { layout } = claimed();
 	await installed(layout, [["4.0.0", "1.0.0"]]);
@@ -1342,13 +1429,38 @@ posixTest("upgradeBundled never downgrades a newer Pi installed with update --la
 	const lines: string[] = [];
 	const result = await upgradeBundled({ layout, home: user, platform: "darwin", arch: "arm64", env: {}, adapters: same.adapters, out: (line: string) => lines.push(line) });
 	assert.deepEqual(result, { id: "4.1.0-1.0.5", changed: false });
-	assert.deepEqual(lines, ["Gentle Shell 4.1.0 is current; Pi 1.0.5 (installed with 'gentle-shell update --latest') is newer than this release's verified Pi 1.0.1."]);
+	assert.deepEqual(lines, ["Gentle Shell 4.1.0 is current; Pi 1.0.5 is newer than this release's verified Pi 1.0.1."]);
 	assert.deepEqual([same.calls.ensureRuntime.length, same.calls.verify.length, same.calls.loaded.length], [0, 0, 0]);
 	assert.equal(activeVersion(layout), "4.1.0-1.0.5");
-	const newer = upgradeAdapters(layout);
-	const upgraded = await upgradeBundled({ layout, home: user, platform: "darwin", arch: "arm64", env: {}, adapters: newer.adapters });
-	assert.equal(upgraded.id, "4.2.0-1.0.2");
-	assert.equal(activeVersion(layout), "4.2.0-1.0.2");
+	const newer = upgradeAdapters(layout, { reported: { shell: "4.2.0", pi: "1.0.5" } });
+	const pnpm = fakePnpm({ shell: "4.2.0", pi: "1.0.5" });
+	newer.adapters.install.run = pnpm.run;
+	const output: string[] = [];
+	const upgraded = await upgradeBundled({ layout, home: user, platform: "darwin", arch: "arm64", env: {}, adapters: newer.adapters, out: (line: string) => output.push(line) });
+	assert.deepEqual(upgraded, { id: "4.2.0-1.0.5", changed: true, previous: "4.1.0-1.0.5", removed: ["4.0.0-1.0.0", "4.1.0-1.0.1"] });
+	assert.equal(activeVersion(layout), "4.2.0-1.0.5");
+	assert.deepEqual(pnpm.runs[0].args.slice(1), ["install", "--no-frozen-lockfile"]);
+	assert.equal(existsSync(join(layout.versions, upgraded.id, "pnpm-lock.yaml")), false);
+	assert.match(output[0], /warning:.*Pi 1\.0\.5.*verified Pi 1\.0\.2.*without.*lockfile/);
+	assert.match(output[1], /Upgraded to Gentle Shell 4\.2\.0 with Pi 1\.0\.5/);
+});
+
+posixTest("a failed new Shell installation with preserved newer Pi leaves current unchanged", async () => {
+	const { user, layout } = await activeInstall();
+	await installed(layout, [["4.1.0", "1.0.5"]]);
+	activateVersion(layout, "4.1.0-1.0.5");
+	const { adapters, calls } = upgradeAdapters(layout);
+	const attempts: string[][] = [];
+	adapters.install.run = (_command: string, args: string[]) => { attempts.push(args); return { status: 1, stdout: "fixture failed", stderr: "" }; };
+	const output: string[] = [];
+	await assert.rejects(upgradeBundled({ layout, home: user, platform: "darwin", arch: "arm64", env: {}, adapters, out: (line: string) => output.push(line) }),
+		{ message: "pnpm install failed (exit 1)" });
+	assert.deepEqual(attempts.map((args) => args.slice(1)), [["install", "--no-frozen-lockfile"]]);
+	assert.equal(activeVersion(layout), "4.1.0-1.0.5");
+	assert.equal(existsSync(join(layout.versions, "4.2.0-1.0.5")), false);
+	assert.deepEqual(calls.verify, []);
+	assert.equal(output.length, 1);
+	assert.match(output[0], /warning:/);
 });
 
 function latestAdapters(layout: ReturnType<typeof prefixLayout>, { latestPi = "1.0.5", reported = { shell: "4.1.0", pi: latestPi } } = {}) {

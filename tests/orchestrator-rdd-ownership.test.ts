@@ -6,8 +6,9 @@ import { readDelegationDetail } from "./support/orchestrator-modules.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 const ASSETS = join(ROOT, "assets");
+// cost-speed-painpoints S15 P5a (verdict X1): the contract is injected only while RDD is not off.
 const BOUNDARY =
-	"This package injects the mirrored provider-bundle review execution contract into this session's system prompt at start; Gentle AI writes nothing into the Pi system prompt, and this package owns everything else here. Absent that mirrored contract, this package invents no lifecycle instructions.";
+	"While RDD is not off, this package injects the mirrored provider-bundle review execution contract; Gentle AI writes nothing into this prompt. Absent that mirrored contract, this package invents no lifecycle instructions.";
 
 function read(relativePath: string): string {
 	return readFileSync(join(ROOT, relativePath), "utf8");
@@ -67,12 +68,12 @@ test("rendered parent prompt keeps the RDD boundary while omitting lifecycle mir
 	// budget below must cover, not a smaller placeholder production later
 	// exceeds. gentle-shell#1731 T10 (user decision): budget 8,192 -> 8,400 B.
 	// Verification by named risk and the writer-rule fix: 8,400 -> 9,100 B; weak-model economy: 9,100 -> 9,250 B
-	// (the canonical budget in orchestrator-budget.test.ts).
+	// issue #2935 (user decision): 9,250 -> 9,350 B (the canonical budget in orchestrator-budget.test.ts).
 	assert.ok(
 		rendered.includes("Receipt-driven development: unknown (native status unavailable)"),
 		"the default render must include the worst-case RDD status line",
 	);
-	assert.ok(Buffer.byteLength(rendered, "utf8") <= 9250, "the rendered parent prompt must stay within the 9,250 B core budget");
+	assert.ok(Buffer.byteLength(rendered, "utf8") <= 9350, "the rendered parent prompt must stay within the 9,350 B core budget");
 });
 
 test("static prompts retain ODD and delegated-work guidance without SDD", () => {

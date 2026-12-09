@@ -5,6 +5,7 @@ import { appendSystemPromptOnce, type AppendableSystemPromptOptions } from "./ap
 import { sameReviewSessionIdentity, resolveCanonicalGitRepositoryIdentity, type ReviewSessionIdentity } from "./review-session-standing-permission.ts";
 import { realpath } from "node:fs/promises";
 import { gentlePiConfigHome } from "./agent-home.ts";
+import { isInteractiveMode } from "./rpc-host.ts";
 import { isPermissionMode, resolvePermissionModePolicy, writePermissionModePolicy, type PermissionMode } from "./permission-mode-policy.ts";
 export type { PermissionMode } from "./permission-mode-policy.ts";
 export const MODE_STATUS_KEY = "gentle:mode";
@@ -15,15 +16,29 @@ export const YOLO_STATUS_TEXT = "🚀 YOLO ON 🔥 — destructive confirmations
 export const SUPER_YOLO_STATUS_TEXT = "💥 SUPER YOLO ON — no permission prompts; private paths stay blocked";
 export const SUPER_YOLO_DIRECTIVE = `<gentle-super-yolo-session>
 SUPER YOLO session standing permission is ON, authorized by the human for this live primary session and canonical workspace. No permission questions are asked in this mode: proceed through ordinary and destructive shell work (including rm, resets, force operations and configured-guard confirmations) without confirmation dialogs, and make implementation and delivery choices directly.
-The ONLY hard line is private material: never read, print, copy, transmit or commit secrets or private credentials — .env files, .ssh, keychains, *.pem/*.key/*.p12/*.pfx, secrets/ directories, cloud credential files. If a task seems to need them, stop and ask the human.
-This does NOT override explicit human restrictions in the live conversation, and never auto-answers ask_user tools, provider consent, maintenance/recovery authorization or opaque-token decisions. Children remain bounded by their delegated task; they receive no independent delivery grant or Super Yolo inheritance.
+The ONLY hard line is private material: never read, print, copy, transmit or commit secrets or private credentials — .env files, .ssh, keychains, *.pem/*.key/*.p12/*.pfx, auth.json, secrets/ directories, cloud credential files. Running a project command that makes another program load those files is allowed; opening, printing, copying or transmitting their contents is not. If a task seems to need them, stop and ask the human.
+This does NOT override explicit human restrictions in the live conversation, and never auto-answers permission-mode selections, ask_user tools, provider consent, maintenance/recovery authorization or opaque-token decisions. Children remain bounded by their delegated task and receive no independent delivery grant; subagents of a session in Super Yolo ask no permission questions either; private material stays blocked for them, and children still block recognized destructive commands.
 </gentle-super-yolo-session>`;
 export const YOLO_DIRECTIVE = `<gentle-yolo-session>
 YOLO session standing permission is ON, authorized by the human for this live primary session and canonical workspace (directly or through a trusted global default).
 Qualify the default commit, push and PR confirmation clauses: for ordinary already-scoped implementation, checks, commits, non-force pushes and PR creation, this activation supplies standing permission instead of repeated permission questions. Make ordinary reversible implementation choices without needless interviews.
+Quoted, cited, logged or analyzed destructive text is not an execution: the mandatory destructive confirmations apply only to commands this session actually runs, never to destructive commands appearing inside issue bodies, file contents, documentation, transcripts or command output. Reading and listing non-sensitive material outside the workspace — including Gentle AI's own skills, docs and configuration — is covered by this standing permission; do not ask permission for those reads. Sensitive-path and private-credential blocks still win. Running a project command that makes another program load sensitive files is allowed; opening, printing, copying or transmitting their contents is not.
 This does NOT override explicit human restrictions, repository policy, project trust, configured confirmations or blocks, or the authorized task scope. Ask before scope expansion, privacy-sensitive disclosure, genuinely unresolved consequential product choices, or ambiguous destinations or credentials. Never invent destinations or credentials.
 Destructive/data-loss confirmations remain mandatory and independent. Never auto-answer ask_user tools, provider consent, maintenance/recovery authorization or opaque-token decisions. Review standing permission and RDD are unchanged. Children remain bounded by their delegated task; they receive no independent delivery grant or YOLO inheritance.
 </gentle-yolo-session>`;
+
+// Super Yolo reaches subagents: set by a launching parent settled in Super Yolo.
+export const PARENT_SUPER_YOLO_ENV = "GENTLE_PI_PARENT_SUPER_YOLO";
+// Shared across extension entries (Pi loads each with its own module instance):
+// the session id each session manager is settled in Super Yolo for.
+const superYoloSessionsKey = Symbol.for("gentle-pi.super-yolo-sessions");
+const superYoloSessions = ((globalThis as typeof globalThis & { [superYoloSessionsKey]?: WeakMap<object, string> })[superYoloSessionsKey] ??= new WeakMap());
+
+/** Whether this session manager's live session is settled in Super Yolo. */
+export function isSuperYoloSession(manager: object | undefined): boolean {
+	const id = manager ? superYoloSessions.get(manager) : undefined;
+	try { return id !== undefined && id === (manager as { getSessionId?: () => unknown }).getSessionId?.(); } catch { return false; }
+}
 
 /** Legacy standalone API; separate from review grants and their registry. */
 export class YoloSessionPolicy {
@@ -57,6 +72,12 @@ export function updateYoloPrompt(options: AppendableSystemPromptOptions | null |
 	if (superActive) appendSystemPromptOnce(options, SUPER_YOLO_DIRECTIVE);
 	else if (active) appendSystemPromptOnce(options, YOLO_DIRECTIVE);
 }
+const MODE_CHOICES: ReadonlyArray<{ mode: PermissionMode; label: string }> = [
+	{ mode: "normal", label: "normal — standard permission prompts" },
+	{ mode: "auto", label: "auto — independent checks; extra model calls" },
+	{ mode: "yolo", label: "yolo — scoped work; destructive actions ask" },
+	{ mode: "super-yolo", label: "super-yolo — no permission prompts; private paths blocked; consent remains" },
+];
 const HUMAN_ACTION = { on: "on", off: "off", toggle: "" } as const;
 type HumanAction = (typeof HUMAN_ACTION)[keyof typeof HUMAN_ACTION];
 export const YOLO_DISPLAY = { on: "ON", off: "OFF", unavailable: "UNAVAILABLE" } as const;
@@ -131,6 +152,8 @@ interface ModeIdentity {
 	id: string;
 	workspace: string;
 }
+const sameModeIdentity = (left: ModeIdentity, right: ModeIdentity): boolean =>
+	left.manager === right.manager && left.id === right.id && left.workspace === right.workspace;
 /** UI/slash authoring only. Defaults are read from the dedicated trusted user store. */
 export function registerYoloSessionPolicy(pi: ExtensionAPI, env: NodeJS.ProcessEnv,
 	options: { onChange?: () => void; resolveIdentity?: typeof resolveCanonicalGitRepositoryIdentity } = {}): YoloSessionController {
@@ -154,10 +177,14 @@ export function registerYoloSessionPolicy(pi: ExtensionAPI, env: NodeJS.ProcessE
 	// Rendered strings last published for each context; identical repaints are skipped.
 	const published = new WeakMap<ExtensionContext, { yolo: string | undefined; modeText: string }>();
 	const primary = () => env.GENTLE_PI_AGENTS_CHILD !== "1";
+	// The TUI stays the standard interactive host. The Desktop app's own RPC
+	// process is the other one, and only when it sets the interactive-host marker:
+	// headless RPC children keep the marker stripped, so they stay closed exactly
+	// as before. This is the single host admission every mutation below reuses.
 	const interactive = (ctx: ExtensionContext): boolean => {
 		if (!primary() || !ctx.hasUI) return false;
 		const mode = (ctx as ExtensionContext & { mode?: string }).mode;
-		if (mode !== undefined) return mode === "tui";
+		if (mode !== undefined) return isInteractiveMode(mode, env);
 		try { return (ctx.ui.getAllThemes?.().length ?? 0) > 0; } catch { return false; }
 	};
 	const session = (ctx: ExtensionContext): { manager: ModeIdentity["manager"]; id: string } | undefined => {
@@ -184,8 +211,14 @@ export function registerYoloSessionPolicy(pi: ExtensionAPI, env: NodeJS.ProcessE
 		try { ctx.ui.setStatus(MODE_STATUS_KEY, modeText); } catch { painted = false; /* display only */ }
 		if (painted) published.set(ctx, { yolo, modeText });
 	};
+	// The session manager this controller last shared as settled in Super Yolo.
+	let sharedSuperYolo: object | undefined;
 	const changed = (ctx: ExtensionContext): void => {
-		generation += 1; publish(ctx);
+		generation += 1;
+		if (sharedSuperYolo) superYoloSessions.delete(sharedSuperYolo);
+		sharedSuperYolo = binding && liveMode === "super-yolo" ? binding.manager : undefined;
+		if (sharedSuperYolo && binding) superYoloSessions.set(sharedSuperYolo, binding.id);
+		publish(ctx);
 		try { options.onChange?.(); } catch { /* observer is not authority */ }
 		for (const refresh of [...observers]) { try { refresh(); } catch { /* display only */ } }
 	};
@@ -219,6 +252,9 @@ export function registerYoloSessionPolicy(pi: ExtensionAPI, env: NodeJS.ProcessE
 		finally { pendingCaptures.delete(scope); }
 	};
 	const defaultMode = (): PermissionMode => resolvePermissionModePolicy(store).mode;
+	// Preview and initialization share the same fresh-session default rule.
+	const initialMode = (identity: ModeIdentity): PermissionMode =>
+		seen.get(identity.manager)?.has(identity.id) ? "normal" : defaultMode();
 	const mode = async (ctx: ExtensionContext, admission?: { toolCallId: string }): Promise<PermissionMode> => {
 		const scope = session(ctx);
 		const admissionId = admission?.toolCallId;
@@ -237,8 +273,9 @@ export function registerYoloSessionPolicy(pi: ExtensionAPI, env: NodeJS.ProcessE
 		}
 		if (!binding && identity) {
 			const fresh = !seen.get(identity.manager)?.has(identity.id);
+			const initial = fresh ? initialMode(identity) : "normal";
 			remember(identity); binding = identity;
-			if (fresh) { liveMode = defaultMode(); interactiveGrant = false; changed(ctx); }
+			if (fresh) { liveMode = initial; interactiveGrant = false; changed(ctx); }
 		}
 		// Record after the binding pass: internal changed() bumps above must not strand
 		// a cache entry stamped with a superseded generation. Only admission-keyed
@@ -258,7 +295,7 @@ export function registerYoloSessionPolicy(pi: ExtensionAPI, env: NodeJS.ProcessE
 		binding = undefined; liveMode = "normal"; interactiveGrant = false;
 		changed(ctx); observers.clear();
 	};
-	const setMode = async (requested: PermissionMode, ctx: ExtensionContext, lifetime = () => true): Promise<boolean> => {
+	const setMode = async (requested: PermissionMode, ctx: ExtensionContext, lifetime = () => true, expectedIdentity?: ModeIdentity): Promise<boolean> => {
 		if (!isPermissionMode(requested) || !interactive(ctx) || !lifetime()) return false;
 		const current = bindCurrent(ctx, () => !lifetime());
 		// Revoke immediately, including off versus a pending activation race.
@@ -266,7 +303,7 @@ export function registerYoloSessionPolicy(pi: ExtensionAPI, env: NodeJS.ProcessE
 		binding = undefined; liveMode = "normal"; interactiveGrant = false; changed(ctx);
 		const epoch = generation;
 		const identity = await capture(ctx);
-		if (!current() || epoch !== generation || !identity) return false;
+		if (!current() || epoch !== generation || !identity || (expectedIdentity && !sameModeIdentity(expectedIdentity, identity))) return false;
 		binding = identity; remember(identity); liveMode = requested; interactiveGrant = true; changed(ctx);
 		if (requested === "auto") notify(ctx, AUTO_MODE_NOTICE);
 		return true;
@@ -357,23 +394,35 @@ export function registerYoloSessionPolicy(pi: ExtensionAPI, env: NodeJS.ProcessE
 		},
 	});
 	pi.registerCommand("gentle:yolo", {
-		description: "Ordinary development/delivery permission (enable|disable|status); no argument opens a menu. Destructive confirmations remain.",
+		description: "Choose a session permission mode; enable|disable|status remain available as explicit shortcuts.",
 		handler: async (args, ctx) => {
-			let action = args.trim() || "status";
-			let current = () => true;
-			if (!args.trim() && ctx.hasUI && typeof ctx.ui.select === "function") {
-				current = bindCurrent(ctx);
-				const state = await active(ctx) ? YOLO_DISPLAY.on : YOLO_DISPLAY.off;
-				const selected = await ctx.ui.select(`🚀 Gentle YOLO 🔥 — standing permission (current: ${state})`, ["enable", "disable", "status"]);
+			const action = args.trim() || "status";
+			if (!args.trim() && interactive(ctx) && typeof ctx.ui.select === "function") {
+				const current = bindCurrent(ctx), epoch = generation;
+				const stale = () => notify(ctx, "YOLO unchanged — the session changed while the menu was open.", true);
+				const identity = await capture(ctx);
+				if (!current() || epoch !== generation || !identity) { stale(); return; }
+				// Preview the effective default without initializing authority merely by opening a dialog.
+				const state = binding && sameModeIdentity(binding, identity) ? liveMode : initialMode(identity);
+				const selected = await ctx.ui.select(`Permissions for this session (current: ${state.toUpperCase()})`, MODE_CHOICES.map(choice => choice.label));
 				if (selected === undefined) return;
-				action = selected;
+				if (!current() || epoch !== generation) { stale(); return; }
+				const choice = MODE_CHOICES.find(item => item.label === selected);
+				if (!choice) { notify(ctx, "YOLO unchanged — invalid menu selection.", true); return; }
+				const fresh = await capture(ctx);
+				if (!current() || epoch !== generation || !fresh || !sameModeIdentity(identity, fresh)) { stale(); return; }
+				if (await setMode(choice.mode, ctx, current, identity)) notify(ctx, `Permissions: ${choice.mode.toUpperCase()}`);
+				else stale();
+				return;
 			}
 			if (action !== "enable" && action !== "disable" && action !== "status") {
 				notify(ctx, "Use /gentle:yolo enable|disable|status. State unchanged.", true); return;
 			}
-			if (action === "status") { notify(ctx, await active(ctx) ? YOLO_STATUS_TEXT : "YOLO OFF"); return; }
-			if (await humanAction(action === "enable" ? HUMAN_ACTION.on : HUMAN_ACTION.off, ctx, current)) return;
-			notify(ctx, "YOLO unchanged — the session changed while the menu was open.", true);
+			if (action === "status") {
+				const state = await mode(ctx);
+				notify(ctx, state === "super-yolo" ? SUPER_YOLO_STATUS_TEXT : state === "yolo" ? YOLO_STATUS_TEXT : "YOLO OFF"); return;
+			}
+			await humanAction(action === "enable" ? HUMAN_ACTION.on : HUMAN_ACTION.off, ctx);
 		},
 	});
 	return { active, superActive, mode, setMode, defaultMode, saveDefault, epoch: () => generation, humanAction, reset };

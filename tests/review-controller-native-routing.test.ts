@@ -11,8 +11,9 @@ import { setWindowsAclAuthorityForTesting } from "../lib/review-candidate-view-o
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { __testing, createGentleAiExtension, PendingReviewConsentRegistry } from "../extensions/gentle-ai.ts";
 import { CandidateViewError, CandidateViewRegistry } from "../lib/review-candidate-view.ts";
-import { NATIVE_REVIEW_ERROR_CODE, NativeReviewCliError, NativeReviewConsentRequiredError, type NativeReviewCli } from "../lib/native-review-cli.ts";
+import { NATIVE_REVIEW_ERROR_CODE, NativeReviewCliError, NativeReviewConsentRequiredError, NativeReviewIntegrationError, type NativeReviewCli } from "../lib/native-review-cli.ts";
 import { decodeReviewLastEventClosureV1, decodeReviewConsentV3, decodeReviewStatusV3, type ReviewCollectInputV3, type ReviewStatusV3 } from "../lib/review-integration-v2.ts";
+import { statusV9 } from "./support/status-v9.ts";
 
 // Coordination tests use fixture authority; real Windows ACL coverage lives
 // in review-candidate-view.test.ts, in a separate test process.
@@ -143,9 +144,12 @@ test("STATUS renders the managed_assets_outdated continuation command as the act
 test("caller-relative STATUS approved guidance preserves selected root against a different session", async () => {
 	const lineageId = "caller-relative-status";
 	const root = realpathSync(process.cwd());
-	const native = { targetStatus: async () => approvedAcknowledgementStatus(lineageId, root) } as unknown as NativeReviewCli;
+	const offered = approvedAcknowledgementStatus(lineageId, root);
+	offered.raw = { ...offered.raw, next_transition: { kind: "execute", execute: { operation: "review.acknowledge-approved" } } };
+	const native = { targetStatus: async () => offered } as unknown as NativeReviewCli;
 	const result = await __testing.executeReviewControllerOperation({ operation: "status", lineageId, workspaceRoot: root }, dirname(root), native);
 	assert.equal(result.next_action, `gentle_review {"operation":"acknowledge-approved","lineageId":"${lineageId}","workspaceRoot":${JSON.stringify(root)}}`);
+	assert.equal((result.blocker as Record<string, unknown>).category, "continuation");
 });
 
 test("caller-relative approved closure guidance preserves selected root and canonical omission", async () => {
@@ -312,7 +316,7 @@ test("public acknowledgement relays one current provider vector and never replay
 	assert.equal(acknowledgementRequests.length, 1);
 });
 
-test("approved acknowledgement reuses an explicit STATUS excluded-untracked selection and clears it after consumption", async () => {
+test("approved acknowledgement uses fresh STATUS after an explicit excluded-untracked selection", async () => {
 	const cwd = process.cwd();
 	const lineageId = "acknowledge-approved-excluded-untracked";
 	const selection = {
@@ -361,7 +365,7 @@ test("approved acknowledgement reuses an explicit STATUS excluded-untracked sele
 	);
 	assert.deepEqual(requests, [
 		{ cwd, lineageId, agent: "pi", ...selection },
-		{ cwd, lineageId, ...selection },
+		{ cwd, lineageId },
 		{ cwd, lineageId, agent: "pi" },
 	]);
 	assert.equal(acknowledgements, 1);
@@ -459,16 +463,21 @@ test("approved acknowledgement reports the burn truthfully when candidate-view c
 	const lineageId = "acknowledge-approved-deferred-cleanup";
 	const contributorRoot = candidateRepository(t);
 	writeFileSync(join(contributorRoot, "tracked.txt"), "candidate\n");
-	let failWorktreeRemove = true;
-	const registry = new CandidateViewRegistry((file, arguments_, options) => {
-		if (failWorktreeRemove && arguments_[0] === "worktree" && arguments_[1] === "remove") {
-			failWorktreeRemove = false;
-			throw Object.assign(new Error("simulated worktree removal failure"), { status: 128 });
-		}
-		return execFileSync(file, arguments_, options);
-	});
+	const registry = new CandidateViewRegistry();
 	t.after(() => registry.cleanupAll());
 	const view = registry.create({ contributorRoot });
+	// The view is an isolated clone removed as a directory; its first removal fails once.
+	let failViewRemoval = true;
+	const rmSyncOriginal = fs.rmSync;
+	t.mock.method(fs, "rmSync", (path: Parameters<typeof fs.rmSync>[0], options?: Parameters<typeof fs.rmSync>[1]) => {
+		if (failViewRemoval && path === view.root) {
+			failViewRemoval = false;
+			throw Object.assign(new Error("simulated view removal failure"), { code: "EBUSY" });
+		}
+		return rmSyncOriginal(path, options);
+	});
+	syncBuiltinESMExports();
+	t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
 	registry.retain(view.token, lineageId);
 	const statusRequests: unknown[] = [];
 	let acknowledgements = 0;
@@ -488,7 +497,7 @@ test("approved acknowledgement reports the burn truthfully when candidate-view c
 	assert.equal(completed.mutation_outcome, "committed");
 	assert.deepEqual(completed.candidate_view_cleanup, {
 		status: "deferred",
-		diagnostics: { code: "candidate-view-git-failure", message: "candidate-view Git command worktree failed; inspect the candidate state before any new START" },
+		diagnostics: { code: "candidate-view-cleanup-failed" },
 		next_action: "retry-candidate-view-cleanup-or-remove-the-view-out-of-band",
 	});
 	assert.ok(existsSync(view.root), "a failed teardown preserves the candidate view");
@@ -747,7 +756,7 @@ test("selectorless STATUS uses a retained committed selector only at its retaine
 	]);
 });
 
-test("STATUS preserves retained intended-untracked selection through selectorless same-lineage replacement collection", async () => {
+test("STATUS forwards only explicit intended-untracked selection and preserves replacement collection", async () => {
 	const cwd = process.cwd();
 	const lineageId = "selectorless-replacement";
 	const selectedUntracked = {
@@ -789,7 +798,7 @@ test("STATUS preserves retained intended-untracked selection through selectorles
 		undefined,
 		selections,
 	);
-	assert.equal(selections.size, 2);
+	assert.equal(selections.size, 1);
 	await __testing.executeReviewControllerOperation(
 		{ operation: "status", lineageId, input: JSON.stringify({ baseRef: "main", committedOnly: true }) },
 		cwd,
@@ -800,7 +809,7 @@ test("STATUS preserves retained intended-untracked selection through selectorles
 		selections,
 	);
 	assert.deepEqual(requests[1], { cwd, lineageId, agent: "pi", baseRef: "main", committedOnly: true });
-	assert.equal(selections.size, 1);
+	assert.equal(selections.size, 0);
 	const replacementStatus = await __testing.executeReviewControllerOperation(
 		{ operation: "status", lineageId },
 		cwd,
@@ -810,7 +819,7 @@ test("STATUS preserves retained intended-untracked selection through selectorles
 		undefined,
 		selections,
 	);
-	assert.equal(selections.size, 2);
+	assert.equal(selections.size, 1);
 	const bindingA = bindingOf(initialStatus);
 	const bindingB = bindingOf(replacementStatus);
 	assert.notEqual(bindingA, bindingB);
@@ -825,7 +834,7 @@ test("STATUS preserves retained intended-untracked selection through selectorles
 		true,
 	);
 	assert.deepEqual({ outcome: stale.outcome, requests: requests.length, captures }, { outcome: "capture-binding-rejected", requests: 4, captures: 0 });
-	assert.deepEqual(requests[3], { cwd, lineageId, agent: "pi", ...selectedUntracked });
+	assert.deepEqual(requests[3], { cwd, lineageId, agent: "pi" });
 
 	const captured = await __testing.executeReviewCaptureOperation(
 		{ lineageId, collectBinding: bindingB, correctionLines: 1 },
@@ -840,16 +849,16 @@ test("STATUS preserves retained intended-untracked selection through selectorles
 	assert.deepEqual(requests, [
 		{ cwd, lineageId, agent: "pi", ...selectedUntracked },
 		{ cwd, lineageId, agent: "pi", baseRef: "main", committedOnly: true },
-		{ cwd, lineageId, agent: "pi", ...selectedUntracked },
-		{ cwd, lineageId, agent: "pi", ...selectedUntracked },
-		{ cwd, lineageId, agent: "pi", ...selectedUntracked },
+		{ cwd, lineageId, agent: "pi" },
+		{ cwd, lineageId, agent: "pi" },
+		{ cwd, lineageId, agent: "pi" },
 	]);
 	assert.equal(captures, 1);
 
 	const override = { ...selectedUntracked, expectedUntrackedInventory: "override-inventory", intendedUntracked: ["generated/override.json"] };
 	await __testing.executeReviewControllerOperation({ operation: "status", lineageId, input: JSON.stringify(override) }, cwd, native, undefined, undefined, undefined, selections);
 	await __testing.executeReviewControllerOperation({ operation: "status", lineageId }, cwd, native, undefined, undefined, undefined, selections);
-	assert.deepEqual(requests.slice(-2), Array.from({ length: 2 }, () => ({ cwd, lineageId, agent: "pi", ...override })));
+	assert.deepEqual(requests.slice(-2), [{ cwd, lineageId, agent: "pi", ...override }, { cwd, lineageId, agent: "pi" }]);
 });
 
 test("route retention caps, rejects collisions and invalid selectors, and clears every terminal state", async () => {
@@ -1559,13 +1568,19 @@ for (const statusSchema of ["gentle-ai.review-integration.status/v6", "gentle-ai
 	assert.deepEqual(requests.map((request) => request.cwd), [cwd, cwd, cwd]);
 	assert.equal(starts[0]!.cwd, cwd);
 	assert.deepEqual(starts[0]!.intendedUntrackedSelection, { argumentTokens: selection.submission!.argumentTokens, value: JSON.stringify({ schema: "gentle-ai.review-intended-untracked-selection/v1", untracked_scope: "select", expected_untracked_inventory: SHA, intended_untracked: [eligible] }) });
-	for (const invalid of [
-		{ selectionBinding: selectionBinding.replace(eligible, "docs/stale.md"), intendedUntracked: [eligible] },
-		{ selectionBinding, intendedUntracked: [eligible, eligible] }, { selectionBinding, intendedUntracked: ["docs/unknown.md"] },
-	]) {
+	// gentle-pi#941: every refusal named its own check, so a caller holding
+	// provider-issued bytes can tell a stale binding from an ineligible path
+	// instead of retrying the same call.
+	for (const { reason, field, ...invalid } of [
+		{ selectionBinding: selectionBinding.replace(eligible, "docs/stale.md"), intendedUntracked: [eligible], reason: "binding-mismatch" },
+		{ selectionBinding, intendedUntracked: [eligible, eligible], reason: "untracked-selection-invalid" },
+		{ selectionBinding, intendedUntracked: ["docs/unknown.md"], reason: "path-not-eligible", field: "docs/unknown.md" },
+	] as ReadonlyArray<{ reason: string; field?: string; selectionBinding: string; intendedUntracked: readonly string[] }>) {
 		const rejection = await __testing.executeReviewControllerOperation({ operation: "select-intended-untracked", ...invalid } as never, cwd, native, undefined, undefined, undefined, retained);
 		assert.equal(rejection.status, "blocked", JSON.stringify(invalid));
 		assert.equal(rejection.outcome, "intended-untracked-selection-binding-rejected", JSON.stringify(invalid));
+		assert.equal(rejection.reason, reason, JSON.stringify(rejection));
+		assert.equal(rejection.field, field, JSON.stringify(rejection));
 		assert.equal(rejection.mutation_performed, false, JSON.stringify(invalid));
 		assert.equal(rejection.mutation_outcome, "none", JSON.stringify(invalid));
 	}
@@ -1573,6 +1588,71 @@ for (const statusSchema of ["gentle-ai.review-integration.status/v6", "gentle-ai
 	assert.equal(starts.length, 1);
 	assert.equal(requests.every((request) => !("lineageId" in request)), true);
 });
+
+// gentle-pi#941: a selection refused because the live status moved names the field
+// that moved, and an empty selection -- the only honest answer when the candidate
+// touches no untracked file -- is accepted rather than refused.
+for (const scenario of [
+	{ name: "target_identity", moved: (status: ReviewStatusV3) => ({ ...status, targetIdentity: `sha256:${"d".repeat(64)}` }) },
+	{ name: "candidate_tree", moved: (status: ReviewStatusV3) => ({ ...status, projection: { ...status.projection, currentCandidateTree: "e".repeat(40) } }) },
+]) test(`a moved ${scenario.name} refuses the selection by name rather than opaquely`, async (t) => {
+	const cwd = realpathSync(repository(t)), eligible = "selected.md";
+	writeFileSync(join(cwd, eligible), "selected\n");
+	const initialTarget = startStatus(cwd, undefined, [eligible]);
+	const selection = intendedUntrackedSelection(initialTarget, [eligible]);
+	const initial = { ...initialTarget, nextTransition: { kind: "collect", reasonCode: "intended_untracked_selection_required", collect: { inputs: [selection] } }, raw: { schema: "gentle-ai.review-integration.status/v7" } } as ReviewStatusV3;
+	let statusCalls = 0;
+	const starts: Array<Record<string, unknown>> = [], retained = new Map();
+	const native = {
+		reviewMode: async () => ({ operation: "status", scope: "clone", status: { global: "on", cloneLocal: "on", effective: "on", source: "clone_local" } }),
+		// The binding is issued against the first status and revalidated against
+		// the second, which is where a real repository drifts under the caller.
+		targetStatus: async () => (++statusCalls === 1 ? initial : scenario.moved(initial)),
+		start: async (request: Record<string, unknown>) => { starts.push(request); return { lineageId: "unreachable", state: "reviewing", riskLevel: "low", selectedLenses: [], changedFiles: 1, changedLines: 1, correctionBudget: 1, action: "created", lensesRequired: false, riskReasons: [], raw: {} }; },
+	} as unknown as NativeReviewCli;
+	const listed = await __testing.executeReviewControllerOperation({ operation: "status", workspaceRoot: cwd }, cwd, native, undefined, undefined, undefined, retained);
+	const rejection = await __testing.executeReviewControllerOperation({ operation: "select-intended-untracked", selectionBinding: listed.selectionBinding as string, intendedUntracked: [eligible], workspaceRoot: cwd } as never, cwd, native, undefined, undefined, undefined, retained);
+	assert.equal(rejection.outcome, "intended-untracked-selection-binding-rejected", JSON.stringify(rejection));
+	assert.equal(rejection.reason, "status-field-mismatch", JSON.stringify(rejection));
+	assert.equal(rejection.field, scenario.name, JSON.stringify(rejection));
+	assert.equal(starts.length, 0);
+});
+
+// The reporter's own case in gentle-pi#941: the candidate touches only tracked
+// files while the repository carries an unrelated untracked inventory, so the
+// only honest selection is the empty one. It must start, not be refused.
+test("an empty intended-untracked selection excludes every eligible path and starts", async (t) => {
+	const cwd = realpathSync(repository(t)), sessionCwd = repository(t);
+	writeFileSync(join(cwd, "qa screenshot 1.png"), "noise\n");
+	writeFileSync(join(cwd, "mcp.log"), "noise\n");
+	const initialTarget = startStatus(cwd), target = startStatus(cwd);
+	const selection = intendedUntrackedSelection(initialTarget, ["qa screenshot 1.png", "mcp.log"]);
+	const initial = { ...initialTarget, nextTransition: { kind: "collect", reasonCode: "intended_untracked_selection_required", collect: { inputs: [selection] } }, raw: { schema: "gentle-ai.review-integration.status/v7" } } as ReviewStatusV3;
+	const starts: Array<Record<string, unknown>> = [], retained = new Map();
+	const native = {
+		reviewMode: async () => ({ operation: "status", scope: "clone", status: { global: "on", cloneLocal: "on", effective: "on", source: "clone_local" } }),
+		targetStatus: async (request: Record<string, unknown>) => ("intendedUntrackedSelection" in request ? target : initial),
+		start: async (request: Record<string, unknown>) => { starts.push(request); return { lineageId: "excluded", state: "reviewing", riskLevel: "low", selectedLenses: [], changedFiles: 1, changedLines: 1, correctionBudget: 1, action: "created", lensesRequired: false, riskReasons: [], raw: {} }; },
+	} as unknown as NativeReviewCli;
+	const listed = await __testing.executeReviewControllerOperation({ operation: "status", workspaceRoot: cwd }, sessionCwd, native, undefined, undefined, undefined, retained);
+	const result = await __testing.executeReviewControllerOperation({ operation: "select-intended-untracked", selectionBinding: listed.selectionBinding as string, intendedUntracked: [], workspaceRoot: cwd } as never, sessionCwd, native, undefined, undefined, undefined, retained);
+	assert.equal(starts.length, 1, JSON.stringify(result));
+	// EXCLUDE, with an empty selection: nothing untracked joins the candidate.
+	assert.deepEqual(starts[0]!.intendedUntrackedSelection, { argumentTokens: selection.submission!.argumentTokens, value: JSON.stringify({ schema: "gentle-ai.review-intended-untracked-selection/v1", untracked_scope: "exclude", expected_untracked_inventory: SHA, intended_untracked: [] }) });
+	assert.equal(result.reason, undefined, JSON.stringify(result));
+});
+
+function intendedUntrackedSelection(status: ReviewStatusV3, eligible: readonly string[]): ReviewCollectInputV3 {
+	return {
+		name: "intended_untracked_selection", schema: "gentle-ai.review-intended-untracked-selection/v1", captureOperation: "external.select_intended_untracked",
+		arguments: [
+			{ name: "target_identity", value: SHA }, { name: "projection", value: "workspace" },
+			{ name: "base_tree", value: status.projection.baseTree }, { name: "candidate_tree", value: status.projection.currentCandidateTree },
+			{ name: "eligible_paths_json", value: JSON.stringify([...eligible]) }, { name: "expected_untracked_inventory", value: SHA },
+		],
+		submission: { operationToken: "status", argumentTokens: ["--contract=gentle-ai.review-integration/v2", "--next-transition=true", "--agent=pi", "--projection=workspace", "--intended-untracked-selection={{value}}"], values: [{ slot: "intended_untracked_selection", domain: "schema_bound_json", schema: "gentle-ai.review-intended-untracked-selection/v1", substitutionLocation: 4 }] },
+	} as unknown as ReviewCollectInputV3;
+}
 
 test("committed-range inspect stop carries its binding selector into selection STATUS and START, rejecting a mismatched binding", async (t) => {
 	const { cwd, eligible, selection } = untrackedStopFixture(t);
@@ -1590,6 +1670,7 @@ test("committed-range inspect stop carries its binding selector into selection S
 	assert.equal(retained.has(`${cwd}\u0000`), true, "plain inspect stop retains its selector");
 	const mismatch = await __testing.executeReviewControllerOperation({ operation: "select-intended-untracked", selectionBinding: (inspected.selectionBinding as string).replace(eligible, "other.md"), intendedUntracked: [eligible] }, cwd, native, undefined, undefined, undefined, retained);
 	assert.equal(mismatch.outcome, "intended-untracked-selection-binding-rejected");
+	assert.equal(mismatch.reason, "binding-mismatch");
 	assert.equal(requests.length, 1, "mismatched binding must not request another STATUS");
 	assert.equal(starts.length, 0);
 	const selected = await __testing.executeReviewControllerOperation({ operation: "select-intended-untracked", selectionBinding: inspected.selectionBinding, intendedUntracked: [eligible] }, cwd, native, undefined, undefined, undefined, retained);
@@ -1620,12 +1701,182 @@ test("committed-range selection rejects target-identity drift before START", asy
 	const rejected = await __testing.executeReviewControllerOperation({ operation: "select-intended-untracked", selectionBinding: inspected.selectionBinding, intendedUntracked: [eligible] }, cwd, native, undefined, undefined, undefined, retained);
 	assert.equal(rejected.status, "blocked");
 	assert.equal(rejected.outcome, "intended-untracked-selection-binding-rejected");
+	assert.equal(rejected.reason, "status-field-mismatch");
+	assert.equal(rejected.field, "target_identity");
 	assert.equal(rejected.mutation_performed, false);
 	assert.equal(rejected.mutation_outcome, "none");
 	assert.equal(requests.length, 2);
 	assert.equal(requests[1]!.baseRef, baseRef);
 	assert.equal(requests[1]!.committedOnly, true);
 	assert.equal(starts, 0);
+});
+
+test("#6221 registered controller resolves bound intended-untracked selection as STATUS, without START or RECOVER", async (t) => {
+	const cwd = realpathSync(repository(t)), otherRoot = realpathSync(repository(t));
+	const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+	const lineageId = "review-6221", baseRef = git("rev-parse", "HEAD"), namedBase = "refs/heads/main";
+	const bound = status(lineageId, [], "escalated");
+	bound.projection.kind = "base-diff";
+	bound.projection.baseTree = git("rev-parse", "HEAD^{tree}");
+	bound.raw = { schema: "gentle-ai.review-integration.status/v9" };
+	const eligible = "unrelated.md";
+	const input = intendedUntrackedSelection(bound, [eligible]);
+	const argumentTokens = ["--contract=gentle-ai.review-integration/v2", "--next-transition=true", "--agent=pi", `--lineage=${lineageId}`, `--base-ref=${bound.projection.baseTree}`, "--committed-only=true", "--intended-untracked-selection={{value}}"];
+	const submission = { ...input.submission!, argumentTokens, values: [{ ...input.submission!.values[0]!, substitutionLocation: 6 }] };
+	bound.nextTransition = { kind: "collect", reasonCode: "intended_untracked_selection_required", collect: { inputs: [{ ...input, submission }] } };
+	const recovery: ReviewStatusV3 = {
+		...bound, action: "recover", actionDisposition: "escalated",
+		nextTransition: { kind: "execute", reasonCode: "escalation_recovery_available", execute: { operation: "review.recover", arguments: [], preconditions: [], binding: { lineageId, targetIdentity: SHA, revision: SHA } } },
+		raw: { ...bound.raw, authority: { lineage_id: lineageId, revision: SHA, state: "escalated" }, next_transition: { kind: "execute", execute: { operation: "review.recover" } } },
+	};
+	const requests: Array<Record<string, unknown>> = [], mutations: string[] = [];
+	let reread: ReviewStatusV3 = bound;
+	let ambient: ReviewStatusV3 = { ...bound, authority: undefined, applicability: "unrelated", nextTransition: undefined };
+	const native = {
+		targetStatus: async (request: Record<string, unknown>) => {
+			requests.push(request);
+			if (request.intendedUntrackedSelection !== undefined) return recovery;
+			return request.lineageId === lineageId ? reread : ambient;
+		},
+		start: async () => { mutations.push("START"); throw new Error("unexpected START"); },
+		recover: async () => { mutations.push("RECOVER"); throw new Error("unexpected RECOVER"); },
+	} as unknown as NativeReviewCli;
+	const { controller } = reviewRuntime(native, new CandidateViewRegistry());
+	const context = reviewContext(cwd);
+	const run = async (parameters: Record<string, unknown>) => (await controller.execute("6221", parameters, undefined, undefined, context)).details as Record<string, unknown>;
+	const statusParameters = { operation: "status", lineageId, workspaceRoot: cwd, input: JSON.stringify({ baseRef, committedOnly: true }) };
+	const withBase = (ref: string) => ({ ...statusParameters, input: JSON.stringify({ baseRef: ref, committedOnly: true }) });
+	const offered = await run(withBase(namedBase));
+	assert.equal(typeof offered.selectionBinding, "string");
+	const choose = { operation: "select-intended-untracked", selectionBinding: offered.selectionBinding as string, intendedUntracked: [eligible], workspaceRoot: cwd };
+	const selector = { cwd, agent: "pi", lineageId, baseRef: namedBase, committedOnly: true };
+	await t.test("equivalent STATUS selectors preserve the exact binding, but another commit does not", async () => {
+		const equivalent = await run(statusParameters);
+		assert.equal(equivalent.selectionBinding, offered.selectionBinding, JSON.stringify(equivalent));
+		// A different commit with the same tree is not an alias of the offered selector.
+		const otherCommit = git("-c", "user.name=Routing Test", "-c", "user.email=routing@example.invalid", "commit-tree", bound.projection.baseTree, "-p", baseRef, "-m", "different base");
+		const conflict = await run(withBase(otherCommit));
+		assert.deepEqual([conflict.outcome, conflict.reason, conflict.mutation_performed, conflict.mutation_outcome], ["capture-route-registration-rejected", "selector-mismatch", false, "none"]);
+	});
+	const previous = requests.length;
+	const selected = await run(choose);
+	assert.equal(selected.provider_action, "recover", JSON.stringify(selected));
+	assert.deepEqual(requests.slice(previous), [selector, { ...selector, intendedUntrackedSelection: {
+		boundStatus: true, argumentTokens, value: JSON.stringify({ schema: input.schema, untracked_scope: "select", expected_untracked_inventory: SHA, intended_untracked: [eligible] }),
+	} }]);
+	assert.equal(selected.operation, choose.operation);
+	assert.equal(selected.status, "blocked");
+	assert.equal(selected.next_action, "recover-with-provider-disposition");
+	assert.deepEqual(selected.result, recovery.raw);
+	assert.deepEqual(mutations, []);
+
+	await run(withBase(namedBase)); // Obtain a current offer before exercising refusals.
+	const offset = requests.length;
+	const assertRefused = (result: Record<string, unknown>, reason: string) => {
+		assert.equal(result.outcome, "intended-untracked-selection-binding-rejected", JSON.stringify(result));
+		assert.equal(result.reason, reason);
+		assert.equal(result.status, "blocked");
+		assert.equal(result.mutation_performed, false);
+		assert.equal(result.mutation_outcome, "none");
+	};
+	assertRefused(await run({ ...choose, workspaceRoot: otherRoot }), "binding-mismatch");
+	assert.deepEqual(requests.slice(offset), []);
+	assertRefused(await run({ ...choose, selectionBinding: choose.selectionBinding.replace(lineageId, "review-tampered") }), "selection-input-absent");
+	assert.deepEqual(requests.slice(offset), [{ cwd, agent: "pi" }]);
+	await assert.rejects(() => run({ ...choose, lineageId: "review-tampered" }), /exactly selectionBinding/);
+	reread = { ...bound, authority: { ...bound.authority!, lineageId: "review-other" } };
+	assertRefused(await run(choose), "binding-mismatch");
+	reread = { ...bound, targetIdentity: `sha256:${"d".repeat(64)}` };
+	const stale = await run(choose);
+	assertRefused(stale, "status-field-mismatch");
+	assert.equal(stale.field, "target_identity");
+	assert.deepEqual(requests.slice(offset + 1), [selector, selector]);
+
+	// An old provider can issue a selection while omitting bound lineage in
+	// the descriptor. Neither a STATUS selection nor an inspect shortcut may
+	// reinterpret that descriptor as fresh selection or repair its argv.
+	const legacy = { ...bound, nextTransition: { ...bound.nextTransition!, collect: { inputs: [input] } } };
+	reread = legacy;
+	for (const ref of [namedBase, baseRef]) {
+		const observation = await run(withBase(ref));
+		assert.deepEqual(observation.result, legacy.raw, JSON.stringify(observation));
+		assert.equal(observation.selectionBinding, undefined);
+	}
+	const legacySelectOffset = requests.length;
+	const unsupported = await run({ ...choose, selectionBinding: JSON.stringify(input) });
+	assertRefused(unsupported, "selection-input-absent");
+	assert.deepEqual(requests.slice(legacySelectOffset), [{ cwd, agent: "pi" }]);
+	ambient = legacy;
+	const inspect = { operation: "inspect", input: statusParameters.input, untrackedScope: "select" };
+	const observation = { cwd, baseRef, committedOnly: true, agent: "pi" };
+	await t.test("legacy INSPECT validates and replays explicit selection as STATUS", async () => {
+		const from = requests.length;
+		const invalid = await run({ ...inspect, intendedUntracked: ["other.md"] });
+		const valid = await run({ ...inspect, intendedUntracked: [eligible] });
+		assert.deepEqual([invalid.status, invalid.outcome, invalid.reason, invalid.mutation_performed, invalid.mutation_outcome], [
+			"blocked", "inspect-untracked-scope-invalid",
+			"The requested untrackedScope/intendedUntracked combination is invalid for the current intended-untracked stop: paths must be members of the eligible inventory, exclude selects none, and select selects at least one.", false, "none",
+		]);
+		assert.equal(valid.provider_action, "recover", JSON.stringify(valid));
+		assert.deepEqual(valid.result, recovery.raw);
+		assert.deepEqual(requests.slice(from), [observation, observation, { ...observation, untrackedScope: "select", expectedUntrackedInventory: SHA, intendedUntracked: [eligible], intendedUntrackedSelection: {
+			argumentTokens: input.submission!.argumentTokens, value: JSON.stringify({ schema: input.schema, untracked_scope: "select", expected_untracked_inventory: SHA, intended_untracked: [eligible] }),
+		} }]);
+	});
+	const inspected = await run({ operation: "inspect", input: statusParameters.input });
+	assert.equal(inspected.selectionBinding, undefined);
+	assert.doesNotMatch(String(inspected.nextStep), /select-intended-untracked|START/);
+	assert.deepEqual(mutations, []);
+});
+
+// gentle-pi#941: the two remaining refusal reasons had no coverage, so a future
+// refactor could reorder or drop them without a red test. Name each one.
+test("a selection answer against a status with no selection input names the absent input", async (t) => {
+	const cwd = repository(t), eligible = "selected.md";
+	writeFileSync(join(cwd, eligible), "selected\n");
+	// v7 schema but no intended-untracked collect: the caller holds a binding
+	// this status cannot answer, so the input itself is absent.
+	const target = { ...startStatus(cwd), raw: { schema: "gentle-ai.review-integration.status/v7" } } as ReviewStatusV3;
+	let starts = 0;
+	const native = {
+		reviewMode: async () => ({ operation: "status", scope: "clone", status: { global: "on", cloneLocal: "on", effective: "on", source: "clone_local" } }),
+		targetStatus: async () => target,
+		start: async () => { starts++; throw new Error("START must not run without a selection input"); },
+	} as unknown as NativeReviewCli;
+	const rejection = await __testing.executeReviewControllerOperation({ operation: "select-intended-untracked", selectionBinding: JSON.stringify({ name: "intended_untracked_selection" }), intendedUntracked: [eligible] } as never, cwd, native);
+	assert.equal(rejection.status, "blocked", JSON.stringify(rejection));
+	assert.equal(rejection.outcome, "intended-untracked-selection-binding-rejected");
+	assert.equal(rejection.reason, "selection-input-absent");
+	assert.equal(rejection.field, undefined);
+	assert.equal(rejection.mutation_performed, false);
+	assert.equal(rejection.mutation_outcome, "none");
+	assert.equal(starts, 0);
+});
+
+test("an eligible-paths list that is not a JSON array names the unreadable field", async (t) => {
+	const cwd = repository(t), eligible = "selected.md";
+	writeFileSync(join(cwd, eligible), "selected\n");
+	const initialTarget = startStatus(cwd, undefined, [eligible]);
+	const selection = intendedUntrackedSelection(initialTarget, [eligible]);
+	// Valid JSON, wrong shape: an object where the provider contract promises an
+	// array, so the host cannot read eligibility.
+	for (const argument of selection.arguments) if (argument.name === "eligible_paths_json") argument.value = "{}";
+	const initial = { ...initialTarget, nextTransition: { kind: "collect", reasonCode: "intended_untracked_selection_required", collect: { inputs: [selection] } }, raw: { schema: "gentle-ai.review-integration.status/v7" } } as ReviewStatusV3;
+	const starts: Array<Record<string, unknown>> = [];
+	const native = {
+		reviewMode: async () => ({ operation: "status", scope: "clone", status: { global: "on", cloneLocal: "on", effective: "on", source: "clone_local" } }),
+		targetStatus: async () => initial,
+		start: async (request: Record<string, unknown>) => { starts.push(request); throw new Error("START must not run with an unreadable eligible list"); },
+	} as unknown as NativeReviewCli;
+	const listed = await __testing.executeReviewControllerOperation({ operation: "status", workspaceRoot: cwd }, cwd, native);
+	assert.equal(typeof listed.selectionBinding, "string", JSON.stringify(listed));
+	const rejection = await __testing.executeReviewControllerOperation({ operation: "select-intended-untracked", selectionBinding: listed.selectionBinding, intendedUntracked: [eligible] } as never, cwd, native);
+	assert.equal(rejection.status, "blocked", JSON.stringify(rejection));
+	assert.equal(rejection.outcome, "intended-untracked-selection-binding-rejected");
+	assert.equal(rejection.reason, "eligible-paths-unreadable");
+	assert.equal(rejection.mutation_performed, false);
+	assert.equal(rejection.mutation_outcome, "none");
+	assert.equal(starts.length, 0);
 });
 
 // gentle-pi#706: inspect names the exact continuation for the intended-untracked
@@ -1954,12 +2205,6 @@ test("plain START adopts the pre-lineage selection retained by inspect and delet
 	});
 	assert.equal(starts[0]!.untrackedScope, "select");
 	assert.equal(retained.has(`${cwd}\u0000`), false);
-	const lineageEntry = retained.get(`${cwd}\u0000review-started`) as
-		| { untrackedScope: string; submission?: unknown }
-		| undefined;
-	assert.notEqual(lineageEntry, undefined);
-	assert.equal(lineageEntry!.untrackedScope, "select");
-	assert.notEqual(lineageEntry!.submission, undefined);
 });
 
 test("untrackedScope is accepted only by the inspect operation", async (t) => {
@@ -2142,13 +2387,6 @@ test("inspect with a committed-range selector retains baseRef/committedOnly, and
 	assert.equal(starts[0]!.committedOnly, true);
 	assert.equal(starts[0]!.untrackedScope, "select");
 	assert.equal(retained.has(`${cwd}\u0000`), false);
-	const lineageEntry = retained.get(`${cwd}\u0000review-started`) as { untrackedScope: string; baseRef?: string } | undefined;
-	assert.notEqual(lineageEntry, undefined);
-	assert.equal(lineageEntry!.untrackedScope, "select");
-	// The lineage-scoped entry must stay a plain untracked selection: a
-	// leftover baseRef field would make readRetainedNativeUntrackedSelection
-	// mistake it for a RetainedNativeCaptureRoute.
-	assert.equal("baseRef" in lineageEntry!, false);
 });
 
 // gentle-pi#review-ready-inspect-selector: a plain inspect that resolves ready
@@ -3019,7 +3257,6 @@ test("INSPECT ambient input with top-level selected-empty stays read-only when s
 	let mutationCalls = 0;
 	const mutationMethods = [
 		"start", "answerConsent", "reclaim", "recover", "abandon",
-		"quarantineLegacy", "reconcileAuthority", "repairLegacyAlias", "repair",
 		"captureResult", "captureCorrectionPlan", "captureProviderRole", "captureUnachievableLens",
 		"reviewMode",
 	] as const satisfies readonly (keyof NativeReviewCli)[];
@@ -3306,7 +3543,7 @@ test("controller forwards AbortSignal and retains typed native diagnostics witho
 // roughly 28k characters per call and again on every blocked retry. The
 // consumed projection is collectBindings; the raw inputs are the duplicate.
 function fourLensCollectStatus(): { raw: Record<string, unknown>; lenses: readonly string[] } {
-	const captured = JSON.parse(readFileSync(new URL("./fixtures/devbinary/status-v5-capture-result-submission.captured.json", import.meta.url), "utf8")) as Record<string, unknown>;
+	const captured = statusV9(JSON.parse(readFileSync(new URL("./fixtures/devbinary/status-v5-capture-result-submission.captured.json", import.meta.url), "utf8"))) as Record<string, unknown>;
 	const nextTransition = captured.next_transition as { collect: { inputs: Array<Record<string, unknown>> } };
 	const template = nextTransition.collect.inputs[0]!;
 	const lenses = ["review-risk", "review-readability", "review-reliability", "review-resilience"] as const;
@@ -3387,4 +3624,353 @@ test("a correction-plan binding bound to the frozen authority target is captured
 	const foreignListed = await runtime.controller.execute("", { operation: "status", lineageId }, undefined, undefined, context);
 	const refused = await runtime.capture.execute("", { lineageId, collectBinding: bindingOf(foreignListed.details as Record<string, unknown>), correctionLines: 1 }, undefined, undefined, context);
 	assert.equal((refused.details as { outcome?: string }).outcome, "capture-binding-rejected");
+});
+
+test("request context survives unrelated untracked selection and its START continuation", async (t) => {
+ const { cwd, eligible, initial, target } = untrackedStopFixture(t);
+ const retained = new Map(); const starts: Array<Record<string, unknown>> = [];
+ const context = join(cwd, "spec.md"); writeFileSync(context, "Requested behavior");
+ const native = { targetStatus: async (request: Record<string, unknown>) => "intendedUntrackedSelection" in request ? target : initial,
+  start: async (request: Record<string, unknown>) => { starts.push(request); return { lineageId: "context-selected", state: "reviewing", riskLevel: "low", selectedLenses: [], changedFiles: 1, changedLines: 1, correctionBudget: 1, action: "created", lensesRequired: false, riskReasons: [], raw: {} }; }
+ } as unknown as NativeReviewCli;
+ const run = (parameters: Record<string, unknown>) => __testing.executeReviewControllerOperation(parameters, cwd, native, undefined, undefined, undefined, retained);
+ const stopped = await run({ operation: "start", input: JSON.stringify({ mode: "ordinary", requestContextPath: "spec.md" }) });
+ assert.equal(typeof stopped.selectionBinding, "string", JSON.stringify(stopped));
+ const selected = await run({ operation: "select-intended-untracked", selectionBinding: stopped.selectionBinding, intendedUntracked: [eligible] });
+ assert.equal(starts.length, 1, JSON.stringify(selected));
+ assert.equal(starts[0].requestContextPath, context);
+});
+
+test("START with escalate and eligible untracked files still stops for the selection, then carries the escalate only in the native START", async (t) => {
+ const escalate = { item: 2, reason: "changes the auth boundary" };
+ for (const withEscalate of [false, true]) {
+  const { cwd, eligible, initial, target } = untrackedStopFixture(t);
+  const retained = new Map(), starts: Array<Record<string, unknown>> = [], statuses: Array<Record<string, unknown>> = [];
+  // Like the provider: an escalation is refused on any STATUS that does not offer a fresh START.
+  const native = { targetStatus: async (request: Record<string, unknown>) => {
+    statuses.push(request);
+    const status = "intendedUntrackedSelection" in request ? target : initial;
+    if (request.escalate !== undefined && status.nextTransition?.kind !== "execute") throw new Error("invalid_request: --escalate-item can only preflight a fresh START");
+    return status; },
+   start: async (request: Record<string, unknown>) => { starts.push(request); return { lineageId: "escalated-selected", state: "reviewing", riskLevel: "high", selectedLenses: [], changedFiles: 1, changedLines: 1, correctionBudget: 1, action: "created", lensesRequired: false, riskReasons: [], raw: {} }; }
+  } as unknown as NativeReviewCli;
+  const run = (parameters: Record<string, unknown>) => __testing.executeReviewControllerOperation(parameters, cwd, native, undefined, undefined, undefined, retained);
+  const stopped = await run({ operation: "start", input: JSON.stringify({ mode: "ordinary", ...(withEscalate ? { escalate } : {}) }) });
+  assert.equal(typeof stopped.selectionBinding, "string", JSON.stringify(stopped));
+  await run({ operation: "select-intended-untracked", selectionBinding: stopped.selectionBinding, intendedUntracked: [eligible] });
+  assert.equal(starts.length, 1);
+  assert.deepEqual(starts[0].escalate, withEscalate ? escalate : undefined);
+  for (const request of statuses) assert.equal("escalate" in request, false, "the host's own STATUS preflights never carry the escalation");
+  if (!withEscalate) assert.equal("escalate" in starts[0]!, false);
+ }
+});
+
+test("START rejects an invalid escalate as native-start-input-invalid before any native call", async (t) => {
+ const { cwd, initial } = untrackedStopFixture(t);
+ let calls = 0;
+ const native = { targetStatus: async () => { calls++; return initial; }, start: async () => { calls++; throw new Error("must not start"); } } as unknown as NativeReviewCli;
+ for (const bad of [{ item: 9, reason: "x" }, { item: 2, reason: "" }, { item: 2, reason: "é".repeat(251) }, { item: 2, reason: "x", extra: 1 }, { item: 2, reason: "a\nb" }]) {
+  const rejected = await __testing.executeReviewControllerOperation({ operation: "start", input: JSON.stringify({ mode: "ordinary", escalate: bad }) }, cwd, native);
+  assert.equal(rejected.outcome, "native-start-input-invalid", JSON.stringify(rejected));
+  assert.equal(rejected.status, "blocked");
+  assert.equal(rejected.reason, "escalate-invalid");
+  assert.equal(rejected.mutation_performed, false);
+ }
+ assert.equal(calls, 0);
+});
+
+test("START options survive intended-untracked continuation with and without request context", async t => {
+ for (const withContext of [false, true]) for (const selection of ["lenses", "focus"]) for (const includeFile of [false, true]) await t.test(`${selection}, context=${withContext}, include=${includeFile}`, async t => {
+  const { cwd, eligible, initial, target } = untrackedStopFixture(t);
+  const retained = new Map(), starts: Array<Record<string, unknown>> = [];
+  mkdirSync(join(cwd, ".gentle-ai", "policies"), { recursive: true });
+  const policyPath = join(cwd, ".gentle-ai", "policies", "review.json"); writeFileSync(policyPath, "{}\n");
+  if (withContext) writeFileSync(join(cwd, "spec.md"), "Requested behavior");
+  const native = { targetStatus: async (request: Record<string, unknown>) => "intendedUntrackedSelection" in request ? target : initial,
+   start: async (request: Record<string, unknown>) => { starts.push(request); return { lineageId: "options-selected", state: "reviewing", riskLevel: "low", selectedLenses: [], changedFiles: 1, changedLines: 1, correctionBudget: 1, action: "created", lensesRequired: false, riskReasons: [], raw: {} }; }
+  } as unknown as NativeReviewCli;
+  const run = (parameters: Record<string, unknown>) => __testing.executeReviewControllerOperation(parameters, cwd, native, undefined, undefined, undefined, retained);
+  const requested = selection === "lenses" ? { lenses: ["risk"], lensesReason: "permission checks" } : { focus: "reliability" };
+  const stopped = await run({ operation: "start", input: JSON.stringify({ mode: "ordinary", ...requested, policyPath: ".gentle-ai/policies/review.json", ...(withContext ? { requestContextPath: "spec.md" } : {}) }) });
+  assert.equal(typeof stopped.selectionBinding, "string", JSON.stringify(stopped));
+  const resumed = await run({ operation: "select-intended-untracked", selectionBinding: stopped.selectionBinding, intendedUntracked: includeFile ? [eligible] : [] });
+  assert.equal(starts.length, 1, JSON.stringify(resumed));
+  assert.equal(starts[0].policyPath, policyPath);
+  assert.equal(starts[0].untrackedScope, includeFile ? "select" : "exclude");
+  assert.deepEqual(starts[0].intendedUntracked, includeFile ? [eligible] : []);
+  assert.equal(starts[0].requestContextPath, withContext ? join(cwd, "spec.md") : undefined);
+  if (selection === "lenses") { assert.deepEqual(starts[0].lenses, ["review-risk"]); assert.equal(starts[0].lensesReason, "permission checks"); }
+  else assert.equal(starts[0].focus, "reliability");
+ });
+});
+
+test("retained START options reject a changed target before resuming", async t => {
+ const { cwd, eligible, initial } = untrackedStopFixture(t);
+ let changed = false, starts = 0;
+ const native = { targetStatus: async () => changed ? { ...initial, targetIdentity: `sha256:${"f".repeat(64)}` } : initial,
+  start: async () => { starts++; throw new Error("changed target must not start"); } } as unknown as NativeReviewCli;
+ const retained = new Map();
+ const run = (parameters: Record<string, unknown>) => __testing.executeReviewControllerOperation(parameters, cwd, native, undefined, undefined, undefined, retained);
+ const stopped = await run({ operation: "start", input: JSON.stringify({ mode: "ordinary", lenses: ["risk"], lensesReason: "permission checks" }) });
+ changed = true;
+ const result = await run({ operation: "select-intended-untracked", selectionBinding: stopped.selectionBinding, intendedUntracked: [eligible] });
+ assert.equal(result.outcome, "intended-untracked-selection-binding-rejected"); assert.equal(result.field, "target_identity"); assert.equal(starts, 0);
+});
+
+test("capture routes retain a verified selector when identical offers alternate explicit and omitted selectors", async t => {
+ for (const { explicitFirst, frozenDrift } of [{ explicitFirst: true, frozenDrift: false }, { explicitFirst: false, frozenDrift: false }, { explicitFirst: true, frozenDrift: true }]) await t.test(`explicitFirst=${explicitFirst}, frozenDrift=${frozenDrift}`, async t => {
+  const cwd = repository(t), lineageId = "same-offer", routes = new Map(), requests: Array<Record<string, unknown>> = [];
+  const baseRef = execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf8" }).trim();
+  const input = correctionPlanInput(lineageId);
+  const native = { targetStatus: async (request: Record<string, unknown>) => { requests.push(request); return { ...status(lineageId, [input], "correction_required"), ...(frozenDrift ? { authorityTargetIdentity: SHA, targetIdentity: requests.length > 1 ? `sha256:${"f".repeat(64)}` : SHA } : {}) }; },
+   captureCorrectionPlan: async () => ({ schema: "gentle-ai.review-last-event-closure/v1", operation: "review.capture-correction-plan", lineageId, state: "correction_required", storeRevision: SHA }) } as unknown as NativeReviewCli;
+  let observed: Record<string, unknown> = {};
+  for (const explicit of [explicitFirst, !explicitFirst]) {
+   observed = await __testing.executeReviewControllerOperation({ operation: "status", lineageId, ...(explicit ? { input: JSON.stringify({ baseRef, committedOnly: true }) } : {}) }, cwd, native, undefined, undefined, undefined, routes);
+   assert.notEqual(observed.outcome, "capture-route-registration-rejected", JSON.stringify(observed));
+  }
+  const captured = await __testing.executeReviewCaptureOperation({ lineageId, collectBinding: bindingOf(observed), correctionLines: 1 }, cwd, native, undefined, undefined, routes, true);
+  assert.equal(captured.outcome, "native-last-event-closure", JSON.stringify(captured));
+  assert.equal(requests.at(-1)?.baseRef, baseRef); assert.equal(requests.at(-1)?.committedOnly, true);
+ });
+});
+
+test("capture route registration reports safe reasons for target and selector conflicts", async () => {
+ for (const conflict of ["selector", "target", "unverifiable"]) {
+  const lineageId = "conflicting-offer", input = correctionPlanInput(lineageId), routes = new Map();
+  let calls = 0;
+  const native = { targetStatus: async () => { calls++; return { ...status(lineageId, [input]), targetIdentity: conflict === "unverifiable" ? "not-a-target-hash" : conflict === "target" && calls > 1 ? `sha256:${"f".repeat(64)}` : SHA }; } } as unknown as NativeReviewCli;
+  await __testing.executeReviewControllerOperation({ operation: "status", lineageId, input: JSON.stringify({ baseRef: "base-a", committedOnly: true }) }, process.cwd(), native, undefined, undefined, undefined, routes);
+  const rejected = await __testing.executeReviewControllerOperation({ operation: "status", lineageId, ...(conflict === "selector" ? { input: JSON.stringify({ baseRef: "base-b", committedOnly: true }) } : {}) }, process.cwd(), native, undefined, undefined, undefined, routes);
+  assert.equal(rejected.outcome, "capture-route-registration-rejected");
+  assert.equal(rejected.reason, `${conflict === "unverifiable" ? "target-unverifiable" : conflict + "-mismatch"}`);
+ }
+});
+
+test("request context preserves unrelated non-start native stops", async (t) => {
+ const cwd = repository(t); writeFileSync(join(cwd, "spec.md"), "Requested behavior"); const target = startStatus(cwd);
+ target.action = "stop"; target.nextTransition = { kind: "stop", reasonCode: "managed_assets_outdated" };
+ const native = { targetStatus: async () => target } as unknown as NativeReviewCli;
+ const result = await __testing.executeReviewControllerOperation({ operation: "start", input: JSON.stringify({ mode: "ordinary", requestContextPath: "spec.md" }) }, cwd, native);
+ assert.notEqual(result.reason, "request-context-requires-fresh-review");
+ assert.equal(result.result, target.raw);
+});
+
+test("request context remains host-bound through the consent registry", async (t) => {
+ const cwd = repository(t), registry = new PendingReviewConsentRegistry(), session = Symbol("intent-consent");
+ writeFileSync(join(cwd, "spec.md"), "Requested behavior");
+ const consent = decodeReviewConsentV3(JSON.parse(readFileSync(join(process.cwd(), "tests/fixtures/devbinary/consent-v3.captured.json"), "utf8")));
+ const answers: Array<Record<string, unknown>> = [];
+ const native = { targetStatus: async () => startStatus(cwd), start: async () => { throw new NativeReviewConsentRequiredError(consent, join(cwd, "spec.md")); },
+  answerConsent: async (request: Record<string, unknown>) => { answers.push(request); return { kind: "declined", targetIdentity: consent.targetIdentity, projection: consent.projection, riskLevel: consent.riskLevel, changedFiles: 1, changedLines: 1, consent: "declined_this_candidate", raw: {} }; }
+ } as unknown as NativeReviewCli;
+ const run = (parameters: Record<string, unknown>) => __testing.executeReviewControllerOperation(parameters, cwd, native, undefined, undefined, undefined, new Map(), registry, session);
+ const pending = await run({ operation: "start", input: JSON.stringify({ mode: "ordinary", requestContextPath: "spec.md" }) });
+ assert.equal(pending.outcome, "native-review-consent-required");
+ await run({ operation: "answer-consent", input: JSON.stringify({ consentBinding: pending.consent_binding, answer: "declined" }) });
+ assert.equal(answers.length, 1);
+ assert.equal(answers[0].requestContextPath, join(cwd, "spec.md"));
+});
+
+test("request context rechecks sensitive aliases before selection and consent continuations", async (t) => {
+ for (const phase of ["selection", "consent"]) {
+  const { cwd, eligible, initial } = untrackedStopFixture(t);
+  fs.mkdirSync(join(cwd, "docs")); writeFileSync(join(cwd, "docs", "request.md"), "allowed fixture");
+  const retained = new Map(), registry = new PendingReviewConsentRegistry(), session = Symbol(phase);
+  const consent = decodeReviewConsentV3(JSON.parse(readFileSync(join(process.cwd(), "tests/fixtures/devbinary/consent-v3.captured.json"), "utf8")));
+  let queries = 0, answers = 0;
+  const native = { targetStatus: async () => { queries++; return phase === "selection" ? initial : startStatus(cwd); },
+   start: async () => { throw new NativeReviewConsentRequiredError(consent, join(cwd, "docs", "request.md")); },
+   answerConsent: async () => { answers++; throw new Error("sensitive alias must not be forwarded"); }
+  } as unknown as NativeReviewCli;
+  const run = (parameters: Record<string, unknown>) => __testing.executeReviewControllerOperation(parameters, cwd, native, undefined, undefined, undefined, retained, registry, session);
+  const stopped = await run({ operation: "start", input: JSON.stringify({ mode: "ordinary", requestContextPath: "docs/request.md" }) });
+  fs.renameSync(join(cwd, "docs"), join(cwd, "prior-docs")); fs.mkdirSync(join(cwd, "secrets")); writeFileSync(join(cwd, "secrets", "request.md"), "private fixture");
+  fs.symlinkSync(join(cwd, "secrets"), join(cwd, "docs"), process.platform === "win32" ? "junction" : "dir");
+  const before = queries;
+  const result = await run(phase === "selection" ? { operation: "select-intended-untracked", selectionBinding: stopped.selectionBinding, intendedUntracked: [eligible] } : { operation: "answer-consent", input: JSON.stringify({ consentBinding: stopped.consent_binding, answer: "granted" }) });
+  assert.equal(result.reason, "request-context-sensitive-path", phase); assert.equal(queries, before); assert.equal(answers, 0);
+ }
+});
+
+// gentle-shell#3412: a lineage retained with its committed-range projection is
+// bound by that range alone. A status input that carries only an untracked
+// declaration (or nothing) must not be validated against the workspace
+// projection, and the committed range sends no untracked selection flags.
+test("bound STATUS on a committed-only lineage uses the retained range and ignores untracked declarations", async (t) => {
+	const candidateViews = new CandidateViewRegistry();
+	t.after(() => candidateViews.cleanupAll());
+	const cwd = repository(t), lineageId = "committed-only-bound";
+	const view = candidateViews.create({ contributorRoot: cwd, baseRef: execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf8" }).trim(), committedOnly: true });
+	candidateViews.retain(view.token, lineageId);
+	const frozen = candidateViews.resolveProjection(lineageId, cwd);
+	const requests: Array<Record<string, unknown>> = [];
+	const native = { targetStatus: async (request: Record<string, unknown>) => { requests.push(request); return status(lineageId); } } as unknown as NativeReviewCli;
+	for (const input of [undefined, "{}", JSON.stringify({ untrackedScope: "exclude" })]) {
+		const result = await __testing.executeReviewControllerOperation({ operation: "status", lineageId, ...(input === undefined ? {} : { input }) }, cwd, native, undefined, candidateViews);
+		assert.notEqual((result as { outcome?: string }).outcome, "native-status-input-invalid", String(input));
+	}
+	assert.deepEqual(requests, Array.from({ length: 3 }, () => ({ cwd, lineageId, agent: "pi", baseRef: frozen.baseCommit, committedOnly: true })));
+});
+
+test("bound STATUS on a workspace-projection lineage still validates its untracked declaration", async (t) => {
+	const candidateViews = new CandidateViewRegistry();
+	t.after(() => candidateViews.cleanupAll());
+	const cwd = repository(t), lineageId = "workspace-bound";
+	const view = candidateViews.create({ contributorRoot: cwd });
+	candidateViews.retain(view.token, lineageId);
+	const native = { targetStatus: async () => status(lineageId) } as unknown as NativeReviewCli;
+	for (const input of ["{}", JSON.stringify({ untrackedScope: "exclude" })]) {
+		const result = await __testing.executeReviewControllerOperation({ operation: "status", lineageId, input }, cwd, native, undefined, candidateViews);
+		assert.deepEqual({ outcome: (result as { outcome?: string }).outcome, reason: (result as { reason?: string }).reason }, { outcome: "native-status-input-invalid", reason: "untracked-selection-invalid" });
+	}
+});
+
+function committedStatus(lineageId: string): ReviewStatusV3 {
+	const committed = status(lineageId);
+	(committed.projection as { kind: string; projection: string }).kind = "base-diff";
+	(committed.projection as { kind: string; projection: string }).projection = "committed";
+	return committed;
+}
+
+test("fresh-session bound STATUS {} and exclude resolve an unretained committed-only lineage through its own binding", async (t) => {
+	const candidateViews = new CandidateViewRegistry();
+	t.after(() => candidateViews.cleanupAll());
+	const cwd = repository(t), lineageId = "committed-fresh";
+	const requests: Array<Record<string, unknown>> = [];
+	const native = { targetStatus: async (request: Record<string, unknown>) => { requests.push(request); return committedStatus(lineageId); } } as unknown as NativeReviewCli;
+	for (const input of ["{}", JSON.stringify({ untrackedScope: "exclude" })]) {
+		const result = await __testing.executeReviewControllerOperation({ operation: "status", lineageId, input }, cwd, native, undefined, candidateViews);
+		assert.notEqual((result as { outcome?: string }).outcome, "native-status-input-invalid", input);
+	}
+	assert.equal(requests.length, 2);
+	for (const request of requests) { assert.equal(request.lineageId, lineageId); assert.equal("untrackedScope" in request, false); assert.equal("baseRef" in request, false); }
+});
+
+test("retained committed-only lineage still rejects malformed untracked declarations without native calls", async (t) => {
+	const candidateViews = new CandidateViewRegistry();
+	t.after(() => candidateViews.cleanupAll());
+	const cwd = repository(t), lineageId = "committed-malformed";
+	const view = candidateViews.create({ contributorRoot: cwd, baseRef: execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf8" }).trim(), committedOnly: true });
+	candidateViews.retain(view.token, lineageId);
+	let calls = 0;
+	const native = { targetStatus: async () => { calls += 1; return status(lineageId); } } as unknown as NativeReviewCli;
+	for (const body of [
+		{ untrackedScope: "include" },
+		{ untrackedScope: "bogus" },
+		{ untrackedScope: "select", expectedUntrackedInventory: SHA, intendedUntracked: ["../x"] },
+		{ untrackedScope: "select", intendedUntracked: ["a.ts"] },
+	]) {
+		const result = await __testing.executeReviewControllerOperation({ operation: "status", lineageId, input: JSON.stringify(body) }, cwd, native, undefined, candidateViews);
+		assert.deepEqual({ outcome: (result as { outcome?: string }).outcome, reason: (result as { reason?: string }).reason }, { outcome: "native-status-input-invalid", reason: "untracked-selection-invalid" }, JSON.stringify(body));
+	}
+	assert.equal(calls, 0);
+});
+
+test("fresh-session bound STATUS {} on an unretained workspace lineage keeps the untracked-selection refusal", async (t) => {
+	const candidateViews = new CandidateViewRegistry();
+	t.after(() => candidateViews.cleanupAll());
+	const cwd = repository(t), lineageId = "workspace-fresh";
+	const native = { targetStatus: async () => status(lineageId) } as unknown as NativeReviewCli;
+	const result = await __testing.executeReviewControllerOperation({ operation: "status", lineageId, input: "{}" }, cwd, native, undefined, candidateViews);
+	assert.deepEqual({ outcome: (result as { outcome?: string }).outcome, reason: (result as { reason?: string }).reason }, { outcome: "native-status-input-invalid", reason: "untracked-selection-invalid" });
+});
+
+// gentle-shell#3412 (probe side effects): the fresh-session probe must keep the
+// untracked refusal on any non-success outcome and never cache a transport refusal.
+const probeRefusal = { outcome: "native-status-input-invalid", reason: "untracked-selection-invalid" };
+const probeOutcome = (result: unknown) => ({ outcome: (result as { outcome?: string }).outcome, reason: (result as { reason?: string }).reason });
+
+test("fresh-session probe keeps the untracked refusal when the provider refuses transport, and does not cache it", async (t) => {
+	const candidateViews = new CandidateViewRegistry();
+	t.after(() => candidateViews.cleanupAll());
+	const cwd = repository(t), lineageId = "probe-transport";
+	let calls = 0;
+	const refusal = new NativeReviewIntegrationError({
+		schema: "gentle-ai.review-integration.failure/v2", contract: "gentle-ai.review-integration/v2", operation: "status", phase: "preflight",
+		code: "immutable_review_transport_unsupported", message: "transport unsupported", mutationOutcome: "none", authorityApplicability: "unknown",
+		retrySafe: false, replayability: "none", requiredInputs: [], nextAction: "none",
+	} as never);
+	assert.equal(refusal.failureEnvelope.code, "immutable_review_transport_unsupported");
+	const native = { targetStatus: async () => { calls += 1; throw refusal; } } as unknown as NativeReviewCli;
+	__testing.clearReviewTransportProbeForTesting(native);
+	t.after(() => __testing.clearReviewTransportProbeForTesting(native));
+	for (const input of ["{}", JSON.stringify({ untrackedScope: "exclude" }), "{}"]) {
+		const before = calls;
+		const result = await __testing.executeReviewControllerOperation({ operation: "status", lineageId, input }, cwd, native, undefined, candidateViews);
+		assert.deepEqual(probeOutcome(result), probeRefusal, input);
+		assert.equal(calls, before + 1, `native is called again: ${input}`);
+	}
+});
+
+test("fresh-session probe keeps the untracked refusal on a plain native throw", async (t) => {
+	const candidateViews = new CandidateViewRegistry();
+	t.after(() => candidateViews.cleanupAll());
+	const cwd = repository(t), lineageId = "probe-throw";
+	const native = { targetStatus: async () => { throw new Error("boom"); } } as unknown as NativeReviewCli;
+	for (const input of ["{}", JSON.stringify({ untrackedScope: "exclude" })]) {
+		const result = await __testing.executeReviewControllerOperation({ operation: "status", lineageId, input }, cwd, native, undefined, candidateViews);
+		assert.deepEqual(probeOutcome(result), probeRefusal, input);
+	}
+});
+
+test("retained committed lineage: {} and exclude-with-digest equal the omitted-input result", async (t) => {
+	const candidateViews = new CandidateViewRegistry();
+	t.after(() => candidateViews.cleanupAll());
+	const cwd = repository(t), lineageId = "committed-equal";
+	const view = candidateViews.create({ contributorRoot: cwd, baseRef: execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf8" }).trim(), committedOnly: true });
+	candidateViews.retain(view.token, lineageId);
+	const native = { targetStatus: async () => committedStatus(lineageId) } as unknown as NativeReviewCli;
+	const run = (input?: string) => __testing.executeReviewControllerOperation({ operation: "status", lineageId, ...(input === undefined ? {} : { input }) }, cwd, native, undefined, candidateViews);
+	const omitted = await run();
+	assert.deepEqual(await run("{}"), omitted);
+	assert.deepEqual(await run(JSON.stringify({ untrackedScope: "exclude", expectedUntrackedInventory: SHA })), omitted);
+});
+
+// gentle-shell#3424 follow-up A1: an older-than-pinned native contract must
+// reach the tool result with its exact actionable message, not a generic
+// native-operation-failed / native-status-unsupported remediation.
+const STATUS_V8_TOO_OLD = "gentle-ai native review status/v8 is older than the supported v9 (gentle-ai v4.6.0); update gentle-ai or remove the dev-binary override";
+const CAPABILITIES_V25_TOO_OLD = "gentle-ai native review capabilities/v2.5 is older than the supported v2.6 (gentle-ai v4.6.0); update gentle-ai or remove the dev-binary override";
+const tooOldNative = (message: string) => ({
+	targetStatus: async () => { throw new NativeReviewCliError(NATIVE_REVIEW_ERROR_CODE.VERSION_INCOMPATIBLE, "review/status", true, false, message, { operation: "review/status", error_code: NATIVE_REVIEW_ERROR_CODE.VERSION_INCOMPATIBLE, timed_out: false, output_limit_exceeded: false }); },
+}) as unknown as NativeReviewCli;
+
+test("STATUS surfaces the exact status/v8 too-old message as the remediation", async () => {
+	const result = await __testing.executeReviewControllerOperation({ operation: "status" }, process.cwd(), tooOldNative(STATUS_V8_TOO_OLD));
+	assert.equal(result.status, "blocked");
+	assert.equal(result.reason, STATUS_V8_TOO_OLD);
+});
+
+test("INSPECT surfaces the exact capabilities/v2.5 too-old message as the remediation", async () => {
+	const result = await __testing.executeReviewControllerOperation({ operation: "inspect" }, process.cwd(), tooOldNative(CAPABILITIES_V25_TOO_OLD));
+	assert.equal(result.status, "blocked");
+	assert.equal(result.reason, CAPABILITIES_V25_TOO_OLD);
+});
+
+test("a version-incompatible error with a foreign message never leaks it as remediation", async () => {
+	const result = await __testing.executeReviewControllerOperation({ operation: "status" }, process.cwd(), tooOldNative("/Users/someone/private/path is broken"));
+	assert.equal("reason" in result, false);
+	assert.equal(JSON.stringify(result).includes("/Users/someone"), false);
+});
+
+// A bare capabilities/v2 is a real decoder too-old identity (#3424 follow-up).
+test("INSPECT surfaces the bare capabilities/v2 too-old message", async () => {
+	const message = "gentle-ai native review capabilities/v2 is older than the supported v2.6 (gentle-ai v4.6.0); update gentle-ai or remove the dev-binary override";
+	const result = await __testing.executeReviewControllerOperation({ operation: "inspect" }, process.cwd(), tooOldNative(message));
+	assert.equal(result.reason, message);
+});
+
+// Forged near-matches and not-older versions never become a reason.
+test("forged or not-older too-old messages never surface as reason", async () => {
+	const forged = [
+		STATUS_V8_TOO_OLD.replace("status/v8", "status/v9"), STATUS_V8_TOO_OLD.replace("status/v8", "status/v12"),
+		CAPABILITIES_V25_TOO_OLD.replace("v2.5 is", "v2.6 is"), CAPABILITIES_V25_TOO_OLD.replace("v2.5 is", "v2.7 is"), CAPABILITIES_V25_TOO_OLD.replace("v2.5 is", "v3.0 is"),
+		"x" + STATUS_V8_TOO_OLD, STATUS_V8_TOO_OLD + " /Users/someone/secret", STATUS_V8_TOO_OLD + "\n",
+		STATUS_V8_TOO_OLD.replace("v4.6.0", "v4.5.0"),
+	];
+	for (const message of forged) for (const operation of ["status", "inspect"] as const) {
+		const result = await __testing.executeReviewControllerOperation({ operation }, process.cwd(), tooOldNative(message));
+		assert.equal("reason" in result, false, `${operation}: ${JSON.stringify(message)}`);
+	}
 });

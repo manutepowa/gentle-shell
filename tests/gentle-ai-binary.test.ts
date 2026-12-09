@@ -9,6 +9,7 @@ import {
 	GENTLE_AI_BINARY_MISSING_CODE,
 	GENTLE_AI_DEV_BINARY_ENV,
 	GENTLE_AI_VERSION,
+	binaryDigest,
 	gentleAiDevBinaryRegistrationPath,
 	PackageLocalGentleAiBinaryMissingError,
 	registerGentleAiDevBinary,
@@ -96,9 +97,9 @@ async function writeWindowsSourceBinary(packageRoot: string): Promise<{ binaryPa
 	await writeFile(manifestPath, `${JSON.stringify({
 		version: GENTLE_AI_VERSION,
 		method: "go-sumdb-source-build",
-		package: "github.com/gentleman-programming/gentle-ai/v4/cmd/gentle-ai",
-		module: "github.com/gentleman-programming/gentle-ai/v4",
-		tag: "v4.3.1",
+		package: "github.com/gentleman-programming/gentle-ai/v5/cmd/gentle-ai",
+		module: "github.com/gentleman-programming/gentle-ai/v5",
+		tag: RUNTIME_DIRECTORY,
 		architecture: process.arch === "x64" ? "x64" : "arm64",
 		binarySha256: createHash("sha256").update(binary).digest("hex"),
 		moduleChecksum: GENTLE_AI_WINDOWS_SOURCE_MODULE_CHECKSUM,
@@ -185,6 +186,7 @@ test("runtime reuses the binary digest while the file is unchanged and re-hashes
 	const countingRead = (path: string) => { reads++; return readFileSync(path); };
 	assert.equal(resolveGentleAiBinary(packageRoot, "win32", countingRead), binaryPath);
 	assert.equal(resolveGentleAiBinary(packageRoot, "win32", countingRead), binaryPath);
+	assert.equal(binaryDigest(binaryPath, countingRead), createHash("sha256").update(readFileSync(binaryPath)).digest("hex"));
 	assert.equal(reads, 1, "an unchanged binary is hashed once");
 	await writeFile(binaryPath, "tampered Windows source build");
 	assert.throws(() => resolveGentleAiBinary(packageRoot, "win32", countingRead), /package-local-binary-missing/);
@@ -322,7 +324,7 @@ verifiedBinaryTest("production native client never invokes a global gentle-ai ex
 
 	await assert.rejects(
 		() => createNativeReviewCli(adapter, () => resolveGentleAiBinary(packageRoot, process.platform)).targetStatus!({ cwd: packageRoot, lineageId: "review-status-fixture" }),
-		/schema incompatible/,
+		/status\/v3 is older than the supported v9 \(gentle-ai v4\.6\.0\)/,
 	);
 	assert.deepEqual(calls, [binaryPath]);
 	assert.ok(calls.every((file) => file !== "gentle-ai"));

@@ -2,7 +2,8 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
-import { PI_INSTALL_VERSION, goAcquisition, requirements } from "./installer-preflight.mjs";
+import { nodeRequirementClauses, nodeRequirementSatisfied } from "./installer-downloads.mjs";
+import { goAcquisition, requirements } from "./installer-preflight.mjs";
 
 // Local wizard host: a dependency-free loopback HTTP server with a fixed route
 // allowlist. The browser never sends commands, paths, plans or environment:
@@ -71,8 +72,8 @@ export const actionDescriptions = Object.freeze({
 	"persist-pnpm": "Install pnpm under PNPM_HOME with `pnpm add -g`.",
 	"acquire-go": "Download the installer's pinned Go from go.dev and verify it, only to build Gentle AI.",
 	"verify-go": "Check that the downloaded Go runs and reports the pinned version.",
-	"install-pi": "Install the Pi coding agent globally with pnpm.",
-	"install-shell": `Install Gentle Shell (gentle-pi) globally with pnpm. pnpm may put a newer Pi than ${PI_INSTALL_VERSION} next to it ` +
+	"install-pi": "Resolve the latest stable Pi and install that exact version globally with pnpm.",
+	"install-shell": `Install Gentle Shell (gentle-pi) globally with pnpm. pnpm may put another Pi next to it ` +
 		`(at least Pi ${requirements.pi}), and Gentle Shell runs that Pi.`,
 	"provision-native": "Provision the package-native Gentle AI binary with the existing installer.",
 	"setup-shell": "Run the normal `gentle-shell setup`.",
@@ -135,6 +136,7 @@ export const guidance = Object.freeze({
 		"build-gentle-ai-main": `Gentle AI could not be built from its latest \`main\` commit. Check your network connection and that \`go\` runs in a terminal. ${tryAgain}`,
 		"install-shell-main": `Gentle Shell could not be installed from its latest \`main\` commit. Check your network connection. ${tryAgain}`,
 		"record-channel": "Gentle Shell is installed from `main`, but the channel could not be saved under `~/.pi/gentle-ai`. Check that folder's permissions, then run the installer again.",
+		"resolve-pi-version": `The latest stable Pi could not be resolved or did not meet the minimum. No packages were installed. Check your network connection. ${tryAgain}`,
 		"install-pi": `Installing Pi with pnpm failed. Your existing Gentle Shell was not changed. Check your network connection. ${tryAgain}`,
 		"update-shell": "Updating Gentle Shell failed. Run `gentle-shell upgrade` in a terminal to see the details.",
 		"verify-updated-shell": "Gentle Shell did not report the expected version after the update. Run `gentle-shell --version`, then `gentle-shell upgrade` in a terminal.",
@@ -247,6 +249,19 @@ const unmanaged = Object.freeze({
 	shell: "Gentle Shell is already installed, but neither pnpm nor npm manages it (a linked source checkout, for example), so this installer cannot update it. Nothing was replaced. Update it the way you installed it, then select Check again.",
 });
 const STABLE = /^v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})$/;
+/** Plain-language requirement: "1.2.0 or newer" for a minimum, and for a Node
+ * range such as ^22.19.0 || >=23.6.0 "22.19.0 or a later 22.x release, or 23.6.0 or newer". */
+function describeRequirement(required) {
+	if (STABLE.test(required)) return `${required} or newer`;
+	const clauses = nodeRequirementClauses(required);
+	if (!clauses) return null;
+	return clauses.map(({ caret, floor }) => caret ? `${floor.join(".")} or a later ${floor[0]}.x release` : `${floor.join(".")} or newer`).join(", or ");
+}
+/** A found version that does not meet a minimum or Node range; false when unknown. */
+function unmet(found, required) {
+	if (STABLE.test(required)) return older(found, required);
+	return STABLE.test(found) && nodeRequirementClauses(required) !== null && !nodeRequirementSatisfied(required, found);
+}
 function older(found, required) {
 	const [a, b] = [STABLE.exec(found), STABLE.exec(required)];
 	if (!a || !b) return false;
@@ -338,10 +353,10 @@ function blockerGuidance(blocker, inventory, plan) {
 	// An older Node left next to the bootstrap's copy is recorded in the plan.
 	const found = plan.tools?.[blocker.tool]?.found ?? inventory?.[blocker.tool]?.version;
 	const required = plan.tools?.[blocker.tool]?.required;
-	if (typeof found !== "string" || typeof required !== "string" || !older(found, required)) return fixed;
+	if (typeof found !== "string" || typeof required !== "string" || !unmet(found, required)) return fixed;
 	const version = found.replace(/^v/, "");
 	const remedy = tool.remedy ? tool.remedy(required) : "Update it";
-	return `${tool.label} ${version} is installed${tool.where}, but this installer needs ${required} or newer. Nothing was replaced. ${remedy}, then select Check again.`;
+	return `${tool.label} ${version} is installed${tool.where}, but this installer needs ${describeRequirement(required)}. Nothing was replaced. ${remedy}, then select Check again.`;
 }
 
 /** An older Pi's update names its found and target versions and the package
@@ -351,12 +366,12 @@ function actionDescription(action, plan) {
 	const pi = plan.tools?.pi;
 	const stable = (...versions) => versions.every((version) => typeof version === "string" && STABLE.test(version));
 	const bare = (version) => version.replace(/^v/, "");
-	if (action.id === "update-pi" && ["pnpm", "npm"].includes(pi?.owner) && stable(pi.version, pi.required, action.version)) {
-		return `Update Pi ${bare(pi.version)} to ${bare(action.version)} with ${pi.owner}, the package manager that installed it. ` +
+	if (action.id === "update-pi" && action.version === "latest" && ["pnpm", "npm"].includes(pi?.owner) && stable(pi.version, pi.required)) {
+		return `Update Pi ${bare(pi.version)} to the latest stable version with ${pi.owner}, the package manager that installed it. ` +
 			`Gentle Shell needs Pi ${bare(pi.required)} or newer.`;
 	}
 	if (action.id === "install-pi" && pi?.status === "needs-install" && stable(pi.version)) {
-		return `Install Pi ${PI_INSTALL_VERSION} globally with pnpm for Gentle Shell. The Pi ${bare(pi.version)} already on this computer ` +
+		return `Install the latest stable Pi globally with pnpm for Gentle Shell. The Pi ${bare(pi.version)} already on this computer ` +
 			"was not installed with pnpm or npm, so it is left unchanged. Gentle Shell uses the installer's Pi; the `pi` command in a terminal may still run the older one.";
 	}
 	// The pinned Go: its version, the Go found (older, unchecked or missing), and what stays unchanged.
@@ -370,23 +385,36 @@ function actionDescription(action, plan) {
 	return actionDescriptions[action.id] ?? "Prepare the installation.";
 }
 
-/** An older Node or incompatible pnpm the plan records as left in place next to
- * the installer's pinned copy: found and pinned versions, from the plan itself.
+/** An unsupported Node or incompatible pnpm beside the installer's pinned copy:
+ * found and pinned versions, and whether persistence replaces the found Node.
  * Nothing promises PATH precedence: a version manager may prepend its own again.
  */
 function alongsideNotes(plan) {
 	const notes = [];
 	const node = plan.tools?.node;
-	if (STABLE.test(node?.found ?? "") && STABLE.test(node.version ?? "")) {
-		notes.push(`Node.js ${node.found} on this computer is older than ${node.required}, so the installer uses its pinned Node.js ${node.version} ` +
-			`and installs it under $PNPM_HOME. Your Node.js ${node.found} is left unchanged.`);
+	const needs = typeof node?.required === "string" ? describeRequirement(node.required) : null;
+	if (STABLE.test(node?.found ?? "") && STABLE.test(node.version ?? "") && needs !== null) {
+		const persisting = plan.actions.some((action) => action.id === "persist-node");
+		const replacing = node.foundInGlobalBin === true && persisting;
+		const foundOnPath = persisting && node.globalBinNode === true ? " found first on PATH" : "";
+		notes.push(replacing
+			? `Node.js ${node.found} on this computer is not a version Gentle Shell supports (it needs ${needs}). ` +
+				`Your Node.js ${node.found} is managed by pnpm under $PNPM_HOME and will be replaced by the pinned Node.js ${node.version}.`
+			: `Node.js ${node.found} on this computer is not a version Gentle Shell supports (it needs ${needs}), so the installer uses its pinned Node.js ${node.version} ` +
+				`and installs it under $PNPM_HOME. Your Node.js ${node.found}${foundOnPath} is left unchanged.`);
 	}
 	const pnpm = plan.tools?.pnpm;
 	if (STABLE.test(pnpm?.found ?? "") && STABLE.test(pnpm.version ?? "")) {
 		notes.push(`pnpm ${pnpm.found} on this computer is not a pnpm ${pnpm.version.split(".")[0]} release this installer can use, ` +
 			`so the installer uses its pinned pnpm ${pnpm.version} and installs it under $PNPM_HOME. Your pnpm ${pnpm.found} is left unchanged.`);
 	}
-	if (notes.length > 0) notes.push("A version manager such as `mise activate` may still put your own versions first on PATH in new terminals.");
+	const hasAlongside = notes.length > 0;
+	const persistNode = plan.actions.find((action) => action.id === "persist-node");
+	if (persistNode && node?.globalBinNode === true && node.foundInGlobalBin !== true) {
+		const pin = STABLE.test(persistNode.version ?? "") ? ` ${persistNode.version}` : "";
+		notes.push(`The Node.js already in $PNPM_HOME will be replaced by the pinned Node.js${pin}.`);
+	}
+	if (hasAlongside) notes.push("A version manager such as `mise activate` may still put your own versions first on PATH in new terminals.");
 	return notes;
 }
 
@@ -493,6 +521,7 @@ function planView(planId, { inventory, plan }) {
 	const changesProfile = ids.includes("setup-global-bin") || (privateHome !== null && inventory?.globalBin?.onPath !== true);
 	let tools = [];
 	const alongside = alongsideNotes(plan);
+	const replacesNode = ids.includes("persist-node") && (plan.tools?.node?.foundInGlobalBin === true || plan.tools?.node?.globalBinNode === true);
 	// A persistent pnpm next to a bootstrap-only Node is kept (persist-npm), never replaced.
 	if (ids.includes("persist-node")) tools = ids.includes("persist-npm") ? ["node", "npm"] : ["node", "npm", "pnpm"];
 	else if (ids.includes("persist-package-managers")) tools = ["npm", "pnpm"];
@@ -527,8 +556,9 @@ function planView(planId, { inventory, plan }) {
 		persistence: {
 			tools,
 			pnpmHome,
+			...(replacesNode ? { replacesNode: true } : {}),
 			description: tools.length > 0
-				? [`${tools.join(", ")} will be installed under $PNPM_HOME (${pnpmHome ?? "pnpm's home directory"}) so new terminals keep working after the temporary installer tools are removed. Existing installations are not replaced.`, ...alongside, ...(unchecked ? [unchecked] : [])].join(" ")
+				? [`${tools.join(", ")} will be installed under $PNPM_HOME (${pnpmHome ?? "pnpm's home directory"}) so new terminals keep working after the temporary installer tools are removed.${replacesNode ? "" : " Existing installations are not replaced."}`, ...alongside, ...(unchecked ? [unchecked] : [])].join(" ")
 				: unchecked ? `No runtime needs to be installed under $PNPM_HOME. ${unchecked}`
 				: "No runtime needs to be installed under $PNPM_HOME; your existing Node.js, npm and pnpm are reused.",
 		},
@@ -558,7 +588,7 @@ function outcomeView(result) {
 	} else {
 		view.guidance = guidance.outcomes[result.outcome];
 		// The Pi Gentle Shell runs, when pnpm put one other than the installer's next to it.
-		if (typeof result.piVersion === "string" && STABLE.test(result.piVersion) && result.piVersion.replace(/^v/, "") !== PI_INSTALL_VERSION) {
+		if (typeof result.piVersion === "string" && STABLE.test(result.piVersion)) {
 			view.guidance += ` Gentle Shell runs Pi ${result.piVersion.replace(/^v/, "")}, which pnpm installed next to it.`;
 		}
 		if (result.action === "open-new-terminal") view.action = "open-new-terminal";

@@ -1,19 +1,26 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { __testing } from "../extensions/gentle-ai.ts";
+import { __testing, createGentleAiExtension } from "../extensions/gentle-ai.ts";
 import { CandidateViewRegistry } from "../lib/review-candidate-view.ts";
 import { localProfilePinPath, repoProfileDeclarationPath, writeProfilePinSync } from "../lib/agent-profile-pin.ts";
 import { createProfile, emptyProfilesFile, profilesFilePath, writeProfilesFileSync } from "../lib/agent-profiles.ts";
 import type { AgentModelConfig } from "../lib/model-routing-authority.ts";
 import { GENTLE_AI_DEV_BINARY_ENV, resolveGentleAiDevBinaryOverride } from "../lib/gentle-ai-binary.ts";
-import { NativeReviewIntegrationError, type NativeReviewCli, type NativeReviewUnachievableLensCaptureArtifact, type NativeReviewUnachievableLensCaptureRequest } from "../lib/native-review-cli.ts";
-import { REVIEW_HOST_RELAY_FAILURE, REVIEW_HOST_RELAY_PI_TIMEOUT_ENV, REVIEW_HOST_RELAY_PI_TIMEOUT_MAX_MS, REVIEW_HOST_RELAY_SUBMISSION_MISSING_MESSAGE, REVIEW_HOST_RELAY_UNAVAILABLE_MESSAGE, ReviewHostRelayError, type ReviewHostRelayRequest } from "../lib/review-host-relay.ts";
+import { NativeReviewCliV216, NativeReviewIntegrationError, type ExecFileAdapter, type NativeReviewCli } from "../lib/native-review-cli.ts";
+import { REVIEW_HOST_RELAY_FAILURE, REVIEW_HOST_RELAY_PI_TIMEOUT_ENV, REVIEW_HOST_RELAY_PI_TIMEOUT_MAX_MS, REVIEW_HOST_RELAY_SUBMISSION_MISSING_MESSAGE, REVIEW_HOST_RELAY_UNAVAILABLE_MESSAGE, ReviewHostRelayError, reviewHostRelayPiTimeoutMessage, type ReviewHostRelayRequest } from "../lib/review-host-relay.ts";
 import { decodeReviewFailureV2, decodeReviewNextTransitionV3, decodeReviewStatusV3, type ReviewArtifactSubjectV2, type ReviewCaptureSubmissionV1, type ReviewCollectInputV3, type ReviewStatusV3 } from "../lib/review-integration-v2.ts";
 import type { InProcessReviewerRegistry } from "../lib/inprocess-reviewer.ts";
+import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createSessionProfileBind, createSessionProfileClear, createSessionProfileStartupBind, SESSION_PROFILE_CUSTOM_TYPE } from "../lib/session-profile-persistence.ts";
+import { readSessionProfileAuthority } from "../lib/session-profile-authority.ts";
+import { resetSessionProfileBindingsForTesting } from "../lib/session-profile-binding.ts";
+import { resetFrozenInheritedProfilesForTesting, resolveSessionProfile, sessionProfileRoutingAt } from "../lib/session-profile-freeze.ts";
+import { statusV9 } from "./support/status-v9.ts";
 
 // One-slot capture routing: the host relay runs only when the selected
 // provider-returned collect input carries the --materialize token. Every
@@ -77,7 +84,7 @@ function relayCollectInput(lineageId: string, lens: ReviewArtifactSubjectV2["len
 }
 
 function capturedGroupedStatus(lineageId: string, authorityRevision = SHA): ReviewStatusV3 {
-	const raw = JSON.parse(readFileSync(new URL("./fixtures/devbinary/status-v5-capture-result-submission.captured.json", import.meta.url), "utf8")) as Record<string, unknown>;
+	const raw = statusV9(JSON.parse(readFileSync(new URL("./fixtures/devbinary/status-v5-capture-result-submission.captured.json", import.meta.url), "utf8"))) as Record<string, unknown>;
 	// The captured binary's forward-only `finalize` action is not accepted by
 	// this checked-out decoder; retain the v5 capture and normalize only that
 	// unrelated routing action before decoding its provider-owned group.
@@ -196,18 +203,13 @@ function hostMediatedRefuterCollectInput(lineageId: string, revision = SHA): Rev
 interface RoutingHarness {
 	statusQueue: ReviewStatusV3[];
 	statusCalls: Array<{ cwd: string; lineageId?: string; agent?: "pi" }>;
-	unachievableCalls: NativeReviewUnachievableLensCaptureRequest[];
 	native: NativeReviewCli;
 }
 
-type UnachievableResponder = (request: NativeReviewUnachievableLensCaptureRequest) => Promise<NativeReviewUnachievableLensCaptureArtifact>;
-
-// The declaration verb stays OPT-IN: an absent captureUnachievableLens is the invocation-adjacent capability gate, so every pre-existing failure test keeps its exact envelope through the unchanged fall-back.
-function nativeHarness(statuses: readonly ReviewStatusV3[], unachievableResponder?: UnachievableResponder): RoutingHarness {
+function nativeHarness(statuses: readonly ReviewStatusV3[]): RoutingHarness {
 	const harness: RoutingHarness = {
 		statusQueue: [...statuses],
 		statusCalls: [],
-		unachievableCalls: [],
 		native: undefined as unknown as NativeReviewCli,
 	};
 	harness.native = {
@@ -219,7 +221,6 @@ function nativeHarness(statuses: readonly ReviewStatusV3[], unachievableResponde
 			if (next === undefined) throw new Error("status queue exhausted");
 			return next;
 		},
-		...(unachievableResponder === undefined ? {} : { captureUnachievableLens: async (request: NativeReviewUnachievableLensCaptureRequest) => { harness.unachievableCalls.push(request); return await unachievableResponder(request); } }),
 	};
 	return harness;
 }
@@ -257,6 +258,45 @@ test("capture route recovery revalidates a single forecast after route loss", as
 	assert.equal(relays, 1);
 	assert.equal(harness.statusCalls.length, 3);
 	assert.ok(harness.statusCalls.every((request) => request.agent === "pi"));
+});
+
+// #3677: a one-byte transcription error in a kilobytes-long binding read as "stale" and the caller
+// abandoned a lineage whose slot was still offered. The rejection now echoes both digests.
+test("a mistyped collectBinding is rejected with the received and current digests, and the exact binding still runs after the forecast (#3677)", async (t) => {
+	t.after(() => __testing.setReviewHostRelayRunnerForTesting());
+	const cwd = repository(t), lineageId = "mistyped-binding", input = relayCollectInput(lineageId, "review-readability", 0);
+	const current = finalizeStatus(lineageId, [input]);
+	const harness = nativeHarness([current, current, current, current]);
+	let relays = 0;
+	__testing.setReviewHostRelayRunnerForTesting(async () => {
+		relays += 1;
+		return { promptByteLength: 64, resultByteLength: 32, submission: '{"admission_decision":"completed"}' };
+	});
+	const status = await __testing.executeReviewControllerOperation({ operation: "status", lineageId }, cwd, harness.native, undefined, null) as { collectBindings: { collectBinding: string }[] };
+	const exact = status.collectBindings[0]!.collectBinding;
+	const forecast = await __testing.executeReviewCaptureOperation({ lineageId, collectBinding: exact }, cwd, harness.native, undefined, null);
+	assert.equal(forecast.outcome, "reviewer-model-run-forecast");
+	const mistyped = exact.replace("gentle-ai.review-artifact-subject/v2", "gentle-ai/review-artifact-subject/v2");
+	assert.equal(mistyped.length, exact.length);
+	const digest = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
+	const rejected = await __testing.executeReviewCaptureOperation({ lineageId, collectBinding: mistyped, reviewerRunAcknowledged: true }, cwd, harness.native, undefined, null);
+	const { blocker: _blocker, ...rejection } = rejected;
+	assert.deepEqual(rejection, {
+		tool: "gentle_review_capture",
+		status: "blocked",
+		outcome: "capture-binding-rejected",
+		reason: "collectBinding is missing or stale for current STATUS",
+		binding_mismatch: {
+			received_sha256: digest(mistyped),
+			current_sha256: [digest(exact)],
+		},
+		mutation_performed: false,
+		mutation_outcome: "none",
+	});
+	assert.equal(relays, 0);
+	const captured = await __testing.executeReviewCaptureOperation({ lineageId, collectBinding: exact, reviewerRunAcknowledged: true }, cwd, harness.native, undefined, null);
+	assert.equal(captured.status, "captured", JSON.stringify(captured));
+	assert.equal(relays, 1);
 });
 
 test("capture route recovery revalidates a complete group after forecast eviction", async (t) => {
@@ -749,27 +789,59 @@ test("a submission whose outcome is genuinely indeterminate still reconciles thr
 	assert.equal(harness.statusCalls.at(-1)?.agent, "pi", "ordinary host-relay reconciliation preserves the Pi host runtime");
 });
 
-test("a relay timeout reports its one-slot measurements and no auto-follow", async (t) => {
+test("a near-deadline relay timeout leaves the exact public reviewer binding reofferable", async (t) => {
 	t.after(() => __testing.setReviewHostRelayRunnerForTesting());
 	const cwd = repository(t);
-	const lineageId = "relay-lineage";
-	const harness = nativeHarness([finalizeStatus(lineageId, [relayCollectInput(lineageId, "review-risk", 0)])]);
+	const collect = statusV9(JSON.parse(readFileSync(new URL("./fixtures/devbinary/status-v5-capture-result-submission.captured.json", import.meta.url), "utf8")));
+	collect.action = "collect";
+	const lineageId: string = collect.authority.lineage_id;
+	const { lens, selected_order, target_identity } = collect.next_transition.collect.inputs[0].artifact_subject;
+	const binary = join(cwd, ".git", "gentle-ai-fixture");
+	writeFileSync(binary, "fake native provider (argv captured by the ExecFileAdapter)");
+	const argv: (readonly string[])[] = [];
+	let declared = false, runs = 0;
+	const adapter: ExecFileAdapter = async ({ arguments: args }) => {
+		argv.push(args);
+		const reply = (body: unknown) => ({ stdout: JSON.stringify(body), stderr: "", exitCode: 0, signal: null, timedOut: false, outputLimitExceeded: false });
+		if (args[1] === "mode") return reply({ schema: "gentle-ai.review-mode/v1", operation: "status", scope: "both", status: { schema: "gentle-ai.rdd-mode-status/v1", global: "on", clone_local: "", effective: "on", source: "global", revision: SHA } });
+		if (args[1] === "capture-unachievable") {
+			declared = true;
+			return reply({ schema: "gentle-ai.review-capture-unachievable/v1", lineage_id: lineageId, target_identity, lens, selected_order, reason: "relay_transport_bound_exceeded", recorded: true });
+		}
+		assert.deepEqual(args.slice(0, 2), ["review", "status"]);
+		return reply(declared ? { ...collect, action: "stop", next_transition: undefined } : collect);
+	};
+	const timeoutMs = 952_857, elapsedMs = 952_873, promptBytes = 61_582;
 	__testing.setReviewHostRelayRunnerForTesting(async () => {
-		throw new ReviewHostRelayError(
-			REVIEW_HOST_RELAY_FAILURE.PI_TIMED_OUT,
-			"pi",
-			"pi reviewer subprocess exceeded the relay bound",
-			{ exitCode: null, timedOut: true, elapsedMs: 2_256_004, timeoutMs: 2_256_000 },
-		);
+		runs += 1;
+		throw new ReviewHostRelayError(REVIEW_HOST_RELAY_FAILURE.PI_TIMED_OUT, "pi", reviewHostRelayPiTimeoutMessage(elapsedMs, timeoutMs, promptBytes), { timedOut: true, elapsedMs, timeoutMs });
 	});
-
-	const result = await runCapture(cwd, harness, lineageId);
+	const tools = new Map<string, { execute: (id: string, params: unknown, signal: undefined, onUpdate: undefined, ctx: ExtensionContext) => Promise<{ details: Record<string, unknown> }> }>();
+	createGentleAiExtension({ nativeReviewCli: new NativeReviewCliV216(adapter, binary), candidateViews: null, processEnv: { GENTLE_AI_TELEMETRY: "0" } })({ on() {}, registerTool(definition: { name: string }) { tools.set(definition.name, definition as never); }, registerCommand() {} } as unknown as ExtensionAPI);
+	const ctx = { cwd, hasUI: false, sessionManager: profileSession(t, SESSION_PROFILE_CUSTOM_TYPE, createSessionProfileClear()) } as unknown as ExtensionContext;
+	const call = async (name: string, params: Record<string, unknown>) => (await tools.get(name)!.execute(name, params, undefined, undefined, ctx)).details;
+	const status = () => call("gentle_review", { operation: "status", lineageId });
+	const before = await status();
+	const collectBinding = (before.collectBindings as { collectBinding: string }[] | undefined)?.[0]?.collectBinding;
+	assert.ok(collectBinding, JSON.stringify(before));
+	const forecast = await call("gentle_review_capture", { lineageId, collectBinding });
+	assert.deepEqual(forecast.cost_forecast, { transport: "pi_host_relay", model_runs: 1, lenses: [lens] });
+	assert.equal(runs, 0, "the forecast does not launch a reviewer");
+	const from = argv.length;
+	const result = await call("gentle_review_capture", { lineageId, collectBinding, reviewerRunAcknowledged: true });
+	const captureArgv = argv.slice(from).filter((args) => args[1] !== "mode");
+	const after = await status();
+	assert.deepEqual({ outcome: result.outcome, commands: captureArgv.map((args) => args[1]), reoffered: (after.collectBindings as { collectBinding: string }[] | undefined)?.[0]?.collectBinding === collectBinding }, {
+		outcome: "pi-host-relay-timeout", commands: ["status"], reoffered: true,
+	});
 	assert.equal(result.status, "blocked");
-	assert.equal(result.outcome, "pi-host-relay-timeout");
-	assert.deepEqual(result.failure, { kind: "pi-timed-out", stage: "pi", exit_code: null, timed_out: true, elapsed_ms: 2_256_004, timeout_ms: 2_256_000 });
-	assert.match(String(result.next_action), new RegExp(`${REVIEW_HOST_RELAY_PI_TIMEOUT_ENV}=<milliseconds>`));
-	assert.match(String(result.next_action), new RegExp(String(REVIEW_HOST_RELAY_PI_TIMEOUT_MAX_MS)));
-	assert.equal(harness.statusCalls.length, 1);
+	assert.deepEqual(result.failure, { kind: "pi-timed-out", stage: "pi", exit_code: null, timed_out: true, elapsed_ms: elapsedMs, timeout_ms: timeoutMs });
+	assert.equal(result.reason, `the reviewer completion exceeded the relay bound: aborted after ${elapsedMs}ms against a ${timeoutMs}ms limit for a ${promptBytes}-byte materialized prompt. Raise ${REVIEW_HOST_RELAY_PI_TIMEOUT_ENV} above the reviewer's real wall time (ceiling ${REVIEW_HOST_RELAY_PI_TIMEOUT_MAX_MS}ms) or reduce the candidate scope so the materialized prompt is smaller.`);
+	assert.equal(result.next_action, "Call fresh STATUS and submit only an exact reoffered one-slot binding; never replay this capture from transcript inference.");
+	assert.equal(result.mutation_performed, false);
+	assert.equal(result.mutation_outcome, "none");
+	assert.equal(declared, false);
+	assert.equal(runs, 1, "there is no automatic retry");
 });
 
 // gentle-pi#638: the typed stop a provider renders after a host declared a
@@ -810,45 +882,6 @@ function unachievableStopStatus(lineageId: string, lens: ReviewArtifactSubjectV2
 	} as unknown as ReviewStatusV3;
 }
 
-function unachievableArtifact(lineageId: string, lens: ReviewArtifactSubjectV2["lens"], order: number, reason = "relay_transport_bound_exceeded"): NativeReviewUnachievableLensCaptureArtifact {
-	return { schema: "gentle-ai.review-capture-unachievable/v1", lineageId, targetIdentity: SHA, lens, selectedOrder: order, reason, recorded: true };
-}
-
-// gentle-pi#638: a deterministic pi timeout is declared unachievable through
-// the native verb, and one bound STATUS re-query renders the typed stop with
-// its withdraw binding instead of reoffering the same slot.
-test("a deterministic pi timeout declares the slot unachievable and renders the typed stop", async (t) => {
-	t.after(() => __testing.setReviewHostRelayRunnerForTesting());
-	const cwd = repository(t);
-	const lineageId = "relay-lineage";
-	const input = relayCollectInput(lineageId, "review-risk", 0);
-	const stop = unachievableStopStatus(lineageId, "review-risk", 0);
-	const harness = nativeHarness([finalizeStatus(lineageId, [input]), stop], () => Promise.resolve(unachievableArtifact(lineageId, "review-risk", 0)));
-	__testing.setReviewHostRelayRunnerForTesting(async () => {
-		throw new ReviewHostRelayError(REVIEW_HOST_RELAY_FAILURE.PI_TIMED_OUT, "pi", "pi reviewer subprocess exceeded the relay bound", { exitCode: null, timedOut: true, elapsedMs: 2_256_004, timeoutMs: 2_256_000 });
-	});
-
-	const result = await runCapture(cwd, harness, lineageId);
-
-	assert.equal(result.status, "blocked");
-	assert.equal(result.outcome, "unachievable-lens-slot-declared");
-	assert.deepEqual(result.failure, { kind: "pi-timed-out", stage: "pi", exit_code: null, timed_out: true, elapsed_ms: 2_256_004, timeout_ms: 2_256_000 });
-	assert.deepEqual(harness.unachievableCalls, [{ cwd: realpathSync(cwd), lineageId, targetIdentity: SHA, expectedRevision: SHA, requestHash: `sha256:${"0".repeat(64)}`, reason: "relay_transport_bound_exceeded", detail: "killed after 2256004ms against a 2256000ms relay bound", repositoryContext: `rctx1_${"e".repeat(64)}` }]);
-	assert.deepEqual(result.declaration, { lens: "review-risk", selected_order: 0, subject_hash: `sha256:${"0".repeat(64)}`, reason: "relay_transport_bound_exceeded" });
-	assert.deepEqual(result.result, stop.raw);
-	const slots = result.unachievable_lens_slots as Array<{ lens: string; subject_hash: string; withdraw: string }>;
-	assert.equal(slots.length, 1);
-	assert.equal(slots[0]!.lens, "review-risk");
-	assert.equal(slots[0]!.subject_hash, `sha256:${"0".repeat(64)}`);
-	assert.match(slots[0]!.withdraw, /capture-unachievable.*--withdraw=true/);
-	assert.match(String(result.next_action), /withdraw/);
-	assert.equal(result.mutation_performed, true);
-	// gentle-pi#822: the native declaration was recorded, so the flow reports the mutation as committed, not none.
-	assert.equal(result.mutation_outcome, "committed");
-	assert.equal(harness.statusCalls.length, 2, "one selection STATUS plus exactly one bound re-query");
-	assert.equal(harness.statusCalls.at(-1)?.agent, "pi", "the bound re-query preserves the Pi host runtime");
-});
-
 // gentle-pi#638: generic admission rejections describe the submitted reviewer
 // bytes, not a deterministic failure of the provider-bound slot. A fresh
 // reviewer can repair malformed JSON or a binding mismatch, so both retain the
@@ -862,9 +895,12 @@ test("repairable submission refusals retain the exact-slot retry path", async (t
 		"Error: reviewer artifact admission binding_mismatch [invalid_request]\n",
 	]) {
 		const input = relayCollectInput(lineageId, "review-reliability", 0);
-		const harness = nativeHarness([finalizeStatus(lineageId, [input])], async () => {
+		const harness = nativeHarness([finalizeStatus(lineageId, [input])]);
+		let declarations = 0;
+		harness.native.captureUnachievableLens = async () => {
+			declarations += 1;
 			throw new Error("a repairable refusal must not call capture-unachievable");
-		});
+		};
 		__testing.setReviewHostRelayRunnerForTesting(async () => {
 			throw new ReviewHostRelayError(REVIEW_HOST_RELAY_FAILURE.SUBMISSION_REFUSED, "submit", refusal.trim(), { exitCode: 1, stderr: refusal, mutationOutcome: "none" });
 		});
@@ -875,124 +911,9 @@ test("repairable submission refusals retain the exact-slot retry path", async (t
 		assert.equal(result.mutation_performed, false);
 		assert.equal(result.mutation_outcome, "none");
 		assert.match(String(result.next_action), /fresh STATUS/);
-		assert.deepEqual(harness.unachievableCalls, []);
+		assert.equal(declarations, 0);
 		assert.equal(harness.statusCalls.length, 1, "a repairable non-mutation needs no reconciliation before the provider reoffers it");
 	}
-});
-
-// gentle-pi#822: a stop carrying slots that do not match the identity this
-// session declared is a reconciliation failure — never a success rendering
-// someone else's withdraw command.
-test("a stop whose slots do not match the declared identity reports a reconciliation failure", async (t) => {
-	t.after(() => __testing.setReviewHostRelayRunnerForTesting());
-	const cwd = repository(t);
-	const lineageId = "relay-lineage";
-	const input = relayCollectInput(lineageId, "review-risk", 0);
-	const foreignStop = unachievableStopStatus(lineageId, "review-risk", 1);
-	const harness = nativeHarness([finalizeStatus(lineageId, [input]), foreignStop], () => Promise.resolve(unachievableArtifact(lineageId, "review-risk", 0)));
-	__testing.setReviewHostRelayRunnerForTesting(async () => {
-		throw new ReviewHostRelayError(REVIEW_HOST_RELAY_FAILURE.PI_TIMED_OUT, "pi", "pi reviewer subprocess exceeded the relay bound", { exitCode: null, timedOut: true, elapsedMs: 2_256_004, timeoutMs: 2_256_000 });
-	});
-
-	const result = await runCapture(cwd, harness, lineageId);
-
-	assert.equal(result.status, "blocked");
-	assert.equal(result.outcome, "unachievable-lens-declaration-reconciliation-failed");
-	assert.deepEqual(result.declaration, { lens: "review-risk", selected_order: 0, subject_hash: `sha256:${"0".repeat(64)}`, reason: "relay_transport_bound_exceeded" });
-	assert.equal(result.unachievable_lens_slots, undefined, "a foreign slot is never exposed as this session's withdraw command");
-	const reconciliationFailure = result.reconciliation_failure as { outcome?: string; reason?: string } | undefined;
-	assert.equal(reconciliationFailure?.outcome, "unachievable-lens-slot-declaration-unmatched");
-	assert.match(String(reconciliationFailure?.reason), /no unachievable_lens_slots entry matches the declared slot identity/);
-	assert.equal(result.mutation_performed, true);
-	assert.equal(result.mutation_outcome, "committed");
-	assert.match(String(result.next_action), /refused the unachievable declaration/);
-	assert.equal(harness.statusCalls.length, 2, "the bound re-query still runs exactly once");
-});
-
-// gentle-pi#822: with several declared entries on the stop, only the matching
-// identity is exposed — never the withdraw commands of other runs.
-test("a stop carrying several declared slots exposes only the one this session declared", async (t) => {
-	t.after(() => __testing.setReviewHostRelayRunnerForTesting());
-	const cwd = repository(t);
-	const lineageId = "relay-lineage";
-	const input = relayCollectInput(lineageId, "review-risk", 0);
-	const stop = unachievableStopStatus(lineageId, "review-risk", 0);
-	const foreign = unachievableStopStatus(lineageId, "review-reliability", 2).nextTransition?.unachievableLensSlots?.[0];
-	assert.ok(foreign !== undefined);
-	stop.nextTransition = { ...stop.nextTransition!, unachievableLensSlots: [...stop.nextTransition!.unachievableLensSlots!, foreign] };
-	const harness = nativeHarness([finalizeStatus(lineageId, [input]), stop], () => Promise.resolve(unachievableArtifact(lineageId, "review-risk", 0)));
-	__testing.setReviewHostRelayRunnerForTesting(async () => {
-		throw new ReviewHostRelayError(REVIEW_HOST_RELAY_FAILURE.PI_TIMED_OUT, "pi", "pi reviewer subprocess exceeded the relay bound", { exitCode: null, timedOut: true, elapsedMs: 2_256_004, timeoutMs: 2_256_000 });
-	});
-
-	const result = await runCapture(cwd, harness, lineageId);
-
-	assert.equal(result.outcome, "unachievable-lens-slot-declared");
-	const slots = result.unachievable_lens_slots as Array<{ lens: string; selected_order: number; subject_hash: string }>;
-	assert.equal(slots.length, 1, "only the declared entry is exposed");
-	assert.equal(slots[0]!.lens, "review-risk");
-	assert.equal(slots[0]!.selected_order, 0);
-	assert.equal(slots[0]!.subject_hash, `sha256:${"0".repeat(64)}`);
-	assert.equal(result.mutation_outcome, "committed");
-});
-
-// gentle-pi#822 (CodeRabbit finding): success must be proven by the unachievable_lens_slot stop itself — a bound STATUS that comes back with a collect reoffer instead of the stop is a reconciliation failure, never a silent success with no withdraw command.
-test("a bound STATUS that reoffers the collect transition instead of the stop reports a reconciliation failure", async (t) => {
-	t.after(() => __testing.setReviewHostRelayRunnerForTesting());
-	const cwd = repository(t);
-	const lineageId = "relay-lineage";
-	const input = relayCollectInput(lineageId, "review-risk", 0);
-	const harness = nativeHarness([finalizeStatus(lineageId, [input]), finalizeStatus(lineageId, [input])], () => Promise.resolve(unachievableArtifact(lineageId, "review-risk", 0)));
-	__testing.setReviewHostRelayRunnerForTesting(async () => {
-		throw new ReviewHostRelayError(REVIEW_HOST_RELAY_FAILURE.PI_TIMED_OUT, "pi", "pi reviewer subprocess exceeded the relay bound", { exitCode: null, timedOut: true, elapsedMs: 2_256_004, timeoutMs: 2_256_000 });
-	});
-
-	const result = await runCapture(cwd, harness, lineageId);
-
-	assert.equal(result.status, "blocked");
-	assert.equal(result.outcome, "unachievable-lens-declaration-reconciliation-failed");
-	assert.equal(result.unachievable_lens_slots, undefined, "no stop means no withdraw command to expose");
-	const reconciliationFailure = result.reconciliation_failure as { outcome?: string; reason?: string };
-	assert.equal(reconciliationFailure?.outcome, "unachievable-lens-slot-declaration-unmatched");
-	assert.match(String(reconciliationFailure?.reason), /did not return the unachievable_lens_slot stop/);
-	assert.equal(result.mutation_performed, true, "the declaration was recorded");
-	assert.equal(result.mutation_outcome, "committed");
-	assert.equal(harness.statusCalls.length, 2, "the bound re-query still runs exactly once");
-});
-
-// gentle-pi#822 (CodeRabbit finding): the same proof requirement covers every STATUS shape that is not the stop — a foreign stop reason code or no transition at all.
-test("a bound STATUS stop with a foreign reason code or no transition reports a reconciliation failure", async (t) => {
-	t.after(() => __testing.setReviewHostRelayRunnerForTesting());
-	const cwd = repository(t);
-	const lineageId = "relay-lineage";
-	const input = relayCollectInput(lineageId, "review-risk", 0);
-	const responder = () => Promise.resolve(unachievableArtifact(lineageId, "review-risk", 0));
-	const relayFailure = async () => {
-		throw new ReviewHostRelayError(REVIEW_HOST_RELAY_FAILURE.PI_TIMED_OUT, "pi", "pi reviewer subprocess exceeded the relay bound", { exitCode: null, timedOut: true, elapsedMs: 2_256_004, timeoutMs: 2_256_000 });
-	};
-
-	const foreignStop = { ...finalizeStatus(lineageId), nextTransition: { kind: "stop", reasonCode: "rdd_disabled" } } as unknown as ReviewStatusV3;
-	const foreignHarness = nativeHarness([finalizeStatus(lineageId, [input]), foreignStop], responder);
-	__testing.setReviewHostRelayRunnerForTesting(relayFailure);
-	const foreign = await runCapture(cwd, foreignHarness, lineageId);
-
-	assert.equal(foreign.outcome, "unachievable-lens-declaration-reconciliation-failed");
-	assert.equal(foreign.unachievable_lens_slots, undefined);
-	const foreignFailure = foreign.reconciliation_failure as { outcome?: string; reason?: string };
-	assert.match(String(foreignFailure?.reason), /did not return the unachievable_lens_slot stop/);
-	assert.equal(foreign.mutation_performed, true);
-	assert.equal(foreign.mutation_outcome, "committed");
-
-	const bareHarness = nativeHarness([finalizeStatus(lineageId, [input]), finalizeStatus(lineageId)], responder);
-	__testing.setReviewHostRelayRunnerForTesting(relayFailure);
-	const bare = await runCapture(cwd, bareHarness, lineageId);
-
-	assert.equal(bare.outcome, "unachievable-lens-declaration-reconciliation-failed");
-	assert.equal(bare.unachievable_lens_slots, undefined);
-	const bareFailure = bare.reconciliation_failure as { outcome?: string; reason?: string };
-	assert.match(String(bareFailure?.reason), /did not return the unachievable_lens_slot stop/);
-	assert.equal(bare.mutation_outcome, "committed");
-	assert.equal(bareHarness.statusCalls.length, 2);
 });
 
 // gentle-pi#822: STATUS for one lineage renders only that lineage's withdraw
@@ -1009,121 +930,6 @@ test("an unachievable stop renders the withdraw hint only for the requested line
 	const unmatched = (await __testing.executeReviewControllerOperation({ operation: "status", lineageId: "relay-lineage" }, cwd, unmatchedHarness.native)) as Record<string, unknown>;
 	assert.equal(unmatched.hint, undefined, "no hint when no slot matches the requested lineage");
 	assert.equal(unmatched.requested_lineage_id, "relay-lineage");
-});
-
-// The fail-open capability gate: an older binary that refuses the whole verb
-// keeps today's transport-failure envelope untouched.
-test("an unknown-verb refusal falls back to today's transport-failure behavior", async (t) => {
-	t.after(() => __testing.setReviewHostRelayRunnerForTesting());
-	const cwd = repository(t);
-	const lineageId = "relay-lineage";
-	const harness = nativeHarness([finalizeStatus(lineageId, [relayCollectInput(lineageId, "review-risk", 0)])], async () => {
-		throw Object.assign(new Error("native command returned empty output"), { diagnostics: { stderr: 'Error: unknown review command "capture-unachievable"\n' } });
-	});
-	__testing.setReviewHostRelayRunnerForTesting(async () => {
-		throw new ReviewHostRelayError(REVIEW_HOST_RELAY_FAILURE.PI_TIMED_OUT, "pi", "pi reviewer subprocess exceeded the relay bound", { exitCode: null, timedOut: true, elapsedMs: 2_256_004, timeoutMs: 2_256_000 });
-	});
-
-	const result = await runCapture(cwd, harness, lineageId);
-
-	assert.equal(result.status, "blocked");
-	assert.equal(result.outcome, "pi-host-relay-timeout");
-	assert.equal(harness.unachievableCalls.length, 1, "the verb was attempted exactly once");
-	assert.equal(harness.statusCalls.length, 1, "the fall-back performs no bound STATUS re-query");
-	assert.match(String(result.next_action), new RegExp(`${REVIEW_HOST_RELAY_PI_TIMEOUT_ENV}=<milliseconds>`));
-});
-
-// Every non-capability declaration failure — here a typed binding-mismatch
-// refusal — is surfaced with both failures, never hidden behind the relay
-// failure it followed.
-test("a refused declaration surfaces both failures instead of the transport fall-back", async (t) => {
-	t.after(() => __testing.setReviewHostRelayRunnerForTesting());
-	const cwd = repository(t);
-	const lineageId = "relay-lineage";
-	const harness = nativeHarness([finalizeStatus(lineageId, [relayCollectInput(lineageId, "review-risk", 0)])], async () => {
-		throw Object.assign(new Error("review capture-unachievable binding does not match the current reviewing authority"), { diagnostics: { stderr: "Error: review capture-unachievable binding does not match [invalid_request]" } });
-	});
-	__testing.setReviewHostRelayRunnerForTesting(async () => {
-		throw new ReviewHostRelayError(REVIEW_HOST_RELAY_FAILURE.PI_TIMED_OUT, "pi", "pi reviewer subprocess exceeded the relay bound", { exitCode: null, timedOut: true, elapsedMs: 2_256_004, timeoutMs: 2_256_000 });
-	});
-
-	const result = await runCapture(cwd, harness, lineageId);
-
-	assert.equal(result.status, "blocked");
-	assert.equal(result.outcome, "unachievable-lens-declaration-failed");
-	assert.equal(result.mutation_performed, false);
-	assert.equal(result.mutation_outcome, "none");
-	assert.deepEqual(result.failure, { kind: "pi-timed-out", stage: "pi", exit_code: null, timed_out: true, elapsed_ms: 2_256_004, timeout_ms: 2_256_000 });
-	assert.ok(result.declaration_failure, "the declaration refusal rides the envelope");
-	assert.equal(harness.statusCalls.length, 1, "a refused declaration performs no bound STATUS re-query");
-	assert.match(String(result.next_action), /fresh STATUS/);
-});
-
-// gentle-pi#822 (outside-diff finding): the declaration failure's own envelope carries the mutation truth — a failure AFTER the provider recorded the declaration reports committed, never a hardcoded none.
-test("a declaration failure whose envelope already committed propagates its mutation state", async (t) => {
-	t.after(() => __testing.setReviewHostRelayRunnerForTesting());
-	const cwd = repository(t);
-	const lineageId = "relay-lineage";
-	const harness = nativeHarness([finalizeStatus(lineageId, [relayCollectInput(lineageId, "review-risk", 0)])], async () => {
-		throw Object.assign(new Error("review capture-unachievable failed after recording"), { failureEnvelope: { raw: { code: "invalid_request", message: "review capture-unachievable failed after recording" }, mutationOutcome: "committed" } });
-	});
-	__testing.setReviewHostRelayRunnerForTesting(async () => {
-		throw new ReviewHostRelayError(REVIEW_HOST_RELAY_FAILURE.PI_TIMED_OUT, "pi", "pi reviewer subprocess exceeded the relay bound", { exitCode: null, timedOut: true, elapsedMs: 2_256_004, timeoutMs: 2_256_000 });
-	});
-
-	const result = await runCapture(cwd, harness, lineageId);
-
-	assert.equal(result.status, "blocked");
-	assert.equal(result.outcome, "unachievable-lens-declaration-failed");
-	assert.equal(result.mutation_performed, true);
-	assert.equal(result.mutation_outcome, "committed");
-	assert.ok(result.declaration_failure, "the declaration failure still rides the envelope");
-	assert.equal(harness.statusCalls.length, 1, "a committed outcome needs no reconciliation re-query");
-});
-
-// gentle-pi#822 (outside-diff finding): an unknown declaration outcome is proven or disproven by one bound STATUS re-query without ever changing the failure outcome.
-test("an unknown declaration outcome is proven committed by one bound STATUS re-query", async (t) => {
-	t.after(() => __testing.setReviewHostRelayRunnerForTesting());
-	const cwd = repository(t);
-	const lineageId = "relay-lineage";
-	const input = relayCollectInput(lineageId, "review-risk", 0);
-	const stop = unachievableStopStatus(lineageId, "review-risk", 0);
-	const harness = nativeHarness([finalizeStatus(lineageId, [input]), stop], async () => {
-		throw Object.assign(new Error("native command timed out while recording the declaration"), { failureEnvelope: { raw: { code: "deadline_exceeded", message: "native command timed out" }, mutationOutcome: "unknown" } });
-	});
-	__testing.setReviewHostRelayRunnerForTesting(async () => {
-		throw new ReviewHostRelayError(REVIEW_HOST_RELAY_FAILURE.PI_TIMED_OUT, "pi", "pi reviewer subprocess exceeded the relay bound", { exitCode: null, timedOut: true, elapsedMs: 2_256_004, timeoutMs: 2_256_000 });
-	});
-
-	const result = await runCapture(cwd, harness, lineageId);
-
-	assert.equal(result.status, "blocked");
-	assert.equal(result.outcome, "unachievable-lens-declaration-failed", "the failure outcome never changes");
-	assert.equal(result.mutation_performed, true);
-	assert.equal(result.mutation_outcome, "committed");
-	assert.equal(harness.statusCalls.length, 2, "one selection STATUS plus exactly one bound reconciliation re-query");
-	assert.equal(harness.statusCalls.at(-1)?.agent, "pi", "the reconciliation re-query preserves the Pi host runtime");
-});
-
-// gentle-pi#822 (outside-diff finding): a malformed declaration error with no envelope at all keeps the conservative none outcome and performs no re-query.
-test("a malformed declaration error without an envelope keeps mutation none", async (t) => {
-	t.after(() => __testing.setReviewHostRelayRunnerForTesting());
-	const cwd = repository(t);
-	const lineageId = "relay-lineage";
-	const harness = nativeHarness([finalizeStatus(lineageId, [relayCollectInput(lineageId, "review-risk", 0)])], async () => {
-		throw new TypeError("cannot read properties of undefined (reading 'detail')");
-	});
-	__testing.setReviewHostRelayRunnerForTesting(async () => {
-		throw new ReviewHostRelayError(REVIEW_HOST_RELAY_FAILURE.PI_TIMED_OUT, "pi", "pi reviewer subprocess exceeded the relay bound", { exitCode: null, timedOut: true, elapsedMs: 2_256_004, timeoutMs: 2_256_000 });
-	});
-
-	const result = await runCapture(cwd, harness, lineageId);
-
-	assert.equal(result.status, "blocked");
-	assert.equal(result.outcome, "unachievable-lens-declaration-failed");
-	assert.equal(result.mutation_performed, false);
-	assert.equal(result.mutation_outcome, "none");
-	assert.equal(harness.statusCalls.length, 1, "no envelope means no unknown outcome and no re-query");
 });
 
 test("a non-timeout transport failure keeps its generic continuation and now carries its measurements", async (t) => {
@@ -1212,7 +1018,7 @@ const PINNED_COMPLETE: AgentModelConfig = {
 // three reviewer roles that models.json still configures.
 const PINNED_PARTIAL: AgentModelConfig = { "review-risk": { model: "pinned/risk-model" } };
 
-function pinFixture(t: test.TestContext): string {
+function pinFixture(t: test.TestContext, globalModels: AgentModelConfig | "absent" = GLOBAL_MODELS): string {
 	const configHome = mkdtempSync(join(tmpdir(), "gentle-pi-relay-pin-config-"));
 	const previous = process.env.GENTLE_PI_CONFIG_HOME;
 	const previousDevBinary = process.env[GENTLE_AI_DEV_BINARY_ENV];
@@ -1235,7 +1041,7 @@ function pinFixture(t: test.TestContext): string {
 	store = createProfile(store, "pinned-complete", PINNED_COMPLETE);
 	store = createProfile(store, "pinned-partial", PINNED_PARTIAL);
 	writeProfilesFileSync(profilesFilePath(configHome), store);
-	writeFileSync(join(configHome, "models.json"), `${JSON.stringify(GLOBAL_MODELS, null, 2)}\n`);
+	if (globalModels !== "absent") writeFileSync(join(configHome, "models.json"), `${JSON.stringify(globalModels, null, 2)}\n`);
 	return repository(t);
 }
 
@@ -1398,6 +1204,7 @@ test("a pinned profile missing a required group role is refused typed before any
 	const failure = result.failure as { kind?: string } | undefined;
 	assert.equal(failure?.kind, "reviewer-config-invalid");
 	assert.match(String(result.reason), /no model is configured for review-resilience/, "whole-profile precedence: models.json must not fill the pinned profile's gaps");
+	assert.match(String(result.reason), /\(routing source: repository profile pin; the review-resilience entry is missing\)/, "the refusal names where the routing came from");
 	assert.equal(modelLookups, 0, "the typed refusal fires before any model resolution");
 	assert.equal(authAttempts, 0, "the typed refusal fires before any provider auth");
 });
@@ -1486,4 +1293,252 @@ test("a lens slot with no routing entry never borrows Pi's persisted default mod
 
 	assert.equal(relayed.length, 1);
 	assert.equal(relayed[0]!.selection, undefined);
+});
+
+// gentle-shell#2742, section 7: reviewers check session profile authority as
+// launches do. A saved Pi session whose newest record is the given one.
+function profileSession(t: test.TestContext, customType: string, data: unknown): SessionManager {
+	const dir = mkdtempSync(join(tmpdir(), "gentle-pi-relay-session-"));
+	t.after(() => { rmSync(dir, { recursive: true, force: true }); resetSessionProfileBindingsForTesting(); resetFrozenInheritedProfilesForTesting(); });
+	const manager = SessionManager.create(dir, join(dir, "sessions"));
+	manager.appendMessage({ role: "user", content: "fixture", timestamp: 1 });
+	manager.appendCustomEntry(customType, data);
+	return manager;
+}
+
+const transcript = (manager: SessionManager) => readFileSync(manager.getSessionFile()!, "utf8");
+
+// The v9 host-mediated validator: the refuter slot under the validation operation.
+const hostMediatedValidatorCollectInput = (lineageId: string): ReviewCollectInputV3 => ({ ...hostMediatedRefuterCollectInput(lineageId), name: "provider_validation", schema: "https://gentle-ai.dev/schema/review/validator/v1", captureOperation: "review.capture-validation" });
+
+for (const role of ["lens", "refuter", "validator"] as const)
+	test(`unavailable session profile authority blocks a ${role} capture before any reviewer run, then the same binding resumes`, async (t) => {
+		t.after(() => __testing.setReviewHostRelayRunnerForTesting());
+		const cwd = pinFixture(t);
+		isolatedAgentHome(t, PI_DEFAULT_SETTINGS);
+		const manager = profileSession(t, "gentle-pi.session-profile/v99", { kind: "future" });
+		const lineageId = `relay-authority-${role}`;
+		const input = role === "lens" ? relayCollectInput(lineageId, "review-risk", 0) : role === "refuter" ? hostMediatedRefuterCollectInput(lineageId) : hostMediatedValidatorCollectInput(lineageId);
+		const harness = nativeHarness([finalizeStatus(lineageId, [input]), finalizeStatus(lineageId, [input])]);
+		const relays: string[] = [];
+		__testing.setReviewHostRelayRunnerForTesting(async (request) => { relays.push(request.routingKey); return { promptByteLength: 64, resultByteLength: 32, submission: '{"admission_decision":"completed"}' }; });
+		const before = transcript(manager);
+		const capture = () => __testing.executeReviewCaptureOperation({ lineageId, collectBinding: JSON.stringify(input), reviewerRunAcknowledged: true }, cwd, harness.native, undefined, undefined, undefined, false, undefined, manager.getSessionId(), undefined, manager);
+
+		const blocked = await capture();
+
+		assert.deepEqual([blocked.status, blocked.outcome, blocked.mutation_performed, blocked.mutation_outcome], ["blocked", "session-profile-authority-unavailable", false, "none"]);
+		assert.match(String(blocked.reason), /^Session profile authority unavailable; affected launches are blocked/);
+		assert.deepEqual(relays, [], "no reviewer run starts");
+		assert.equal(transcript(manager), before, "the transcript gains no entry");
+		manager.appendCustomEntry(SESSION_PROFILE_CUSTOM_TYPE, createSessionProfileClear());
+		assert.equal((await capture()).status, "captured", "the untouched review resumes once authority is available");
+		assert.deepEqual(relays, [role === "lens" ? "review-risk" : `review-${role}`]);
+	});
+
+// An older provider's self-contained --execute=true role vector: Go spawns its
+// own pi for the refuter or validator, so it is a reviewer run too.
+function providerRoleVectorInput(lineageId: string, captureOperation: string): ReviewCollectInputV3 {
+	return { name: "provider_role", schema: `https://gentle-ai.dev/schema/review/${captureOperation === "review.capture-refuter" ? "refuter" : "validator"}/v1`, captureOperation, arguments: [...roleBindingArguments(lineageId), { name: "agent", value: "pi", token: "--agent=pi" }, { name: "execute", value: "true", token: "--execute=true" }] };
+}
+
+for (const captureOperation of ["review.capture-refuter", "review.capture-validation"])
+	test(`unavailable session profile authority blocks a self-contained ${captureOperation} vector before Go spawns its reviewer, then the same binding resumes`, async (t) => {
+		const cwd = pinFixture(t);
+		const manager = profileSession(t, "gentle-pi.session-profile/v99", { kind: "future" });
+		const lineageId = `relay-authority-${captureOperation}`, input = providerRoleVectorInput(lineageId, captureOperation);
+		const harness = nativeHarness([finalizeStatus(lineageId, [input]), finalizeStatus(lineageId, [input])]);
+		let spawned = 0;
+		const native: NativeReviewCli = { ...harness.native, captureProviderRole: async () => { spawned += 1; return { schema: "gentle-ai.review-provider-role-capture/v1", lineageId, targetIdentity: SHA, role: "refuter", captured: true } as never; } };
+		const before = transcript(manager);
+		const capture = () => __testing.executeReviewCaptureOperation({ lineageId, collectBinding: JSON.stringify(input) }, cwd, native, undefined, undefined, undefined, false, undefined, manager.getSessionId(), undefined, manager);
+
+		const blocked = await capture();
+
+		assert.deepEqual([blocked.status, blocked.outcome, blocked.mutation_performed, blocked.mutation_outcome], ["blocked", "session-profile-authority-unavailable", false, "none"]);
+		assert.equal(spawned, 0, "no reviewer run starts");
+		assert.equal(transcript(manager), before, "the transcript gains no entry");
+		manager.appendCustomEntry(SESSION_PROFILE_CUSTOM_TYPE, createSessionProfileClear());
+		assert.equal((await capture()).outcome, "native-provider-role-captured", "the untouched review resumes once authority is available");
+		assert.equal(spawned, 1);
+	});
+
+test("unavailable session profile authority blocks a grouped capture before any reviewer run, then the same group resumes", async (t) => {
+	t.after(() => __testing.setReviewHostRelayGroupRunnersForTesting());
+	const cwd = pinFixture(t);
+	const manager = profileSession(t, "gentle-pi.session-profile/v99", { kind: "future" });
+	const lineageId = "relay-authority-group", inputs = groupInputs(lineageId);
+	const harness = nativeHarness([finalizeStatus(lineageId, inputs), finalizeStatus(lineageId, inputs), ...inputs.map((_input, index) => finalizeStatus(lineageId, inputs.slice(index))), finalizeStatus(lineageId)]);
+	let relays = 0;
+	__testing.setReviewHostRelayGroupRunnersForTesting(async (requests) => { relays += requests.length; return requests.map(prepared); }, async () => ({ promptByteLength: 64, resultByteLength: 32, submission: "{}" }));
+	const before = transcript(manager);
+	const capture = () => __testing.executeReviewCaptureGroupOperation({ lineageId, collectBindings: inputs.map((input) => JSON.stringify(input)), reviewerRunAcknowledged: true }, cwd, harness.native, undefined, undefined, undefined, false, undefined, manager.getSessionId(), undefined, manager);
+
+	const blocked = await capture();
+
+	assert.deepEqual([blocked.status, blocked.outcome, blocked.mutation_performed, blocked.mutation_outcome], ["blocked", "session-profile-authority-unavailable", false, "none"]);
+	assert.equal(relays, 0, "no reviewer run starts");
+	assert.equal(harness.statusCalls.length, 1, "only the selecting STATUS ran");
+	assert.equal(transcript(manager), before, "the transcript gains no entry");
+	manager.appendCustomEntry(SESSION_PROFILE_CUSTOM_TYPE, createSessionProfileClear());
+	assert.equal((await capture()).outcome, "native-reviewer-group-status-reconciled", "the untouched group resumes once authority is available");
+	assert.equal(relays, 4);
+});
+
+// The registered tools read the session manager from Pi's ctx, as a real turn does.
+for (const name of ["gentle_review_capture", "gentle_review_capture_group"])
+	test(`the registered ${name} tool blocks on the unavailable authority of ctx.sessionManager`, async (t) => {
+		t.after(() => { __testing.setReviewHostRelayRunnerForTesting(); __testing.setReviewHostRelayGroupRunnersForTesting(); });
+		const cwd = pinFixture(t);
+		const manager = profileSession(t, "gentle-pi.session-profile/v99", { kind: "future" });
+		const lineageId = `relay-authority-tool-${name}`, inputs = name === "gentle_review_capture" ? [relayCollectInput(lineageId, "review-risk", 0)] : groupInputs(lineageId);
+		const harness = nativeHarness([finalizeStatus(lineageId, inputs)]);
+		let relays = 0;
+		__testing.setReviewHostRelayRunnerForTesting(async () => { relays += 1; return { promptByteLength: 64, resultByteLength: 32, submission: "{}" }; });
+		__testing.setReviewHostRelayGroupRunnersForTesting(async (requests) => { relays += requests.length; return requests.map(prepared); }, async () => ({ promptByteLength: 64, resultByteLength: 32, submission: "{}" }));
+		const tools = new Map<string, { execute: (id: string, params: unknown, signal: undefined, onUpdate: undefined, ctx: ExtensionContext) => Promise<{ details: Record<string, unknown> }> }>();
+		createGentleAiExtension({ nativeReviewCli: harness.native })({ on() {}, registerTool(definition: { name: string }) { tools.set(definition.name, definition as never); }, registerCommand() {} } as unknown as ExtensionAPI);
+		const params = name === "gentle_review_capture" ? { lineageId, collectBinding: JSON.stringify(inputs[0]), reviewerRunAcknowledged: true } : { lineageId, collectBindings: inputs.map((input) => JSON.stringify(input)), reviewerRunAcknowledged: true };
+
+		const { details } = await tools.get(name)!.execute("call-1", params, undefined, undefined, { cwd, hasUI: false, sessionManager: manager } as unknown as ExtensionContext);
+
+		assert.deepEqual([details.tool, details.status, details.outcome], [name, "blocked", "session-profile-authority-unavailable"]);
+		assert.equal(relays, 0, "no reviewer run starts");
+	});
+
+test("a review without a session id runs as today, with no record to distrust", async (t) => {
+	t.after(() => __testing.setReviewHostRelayRunnerForTesting());
+	const cwd = pinFixture(t);
+	const lineageId = "relay-authority-no-session", input = relayCollectInput(lineageId, "review-risk", 0);
+	const harness = nativeHarness([finalizeStatus(lineageId, [input])]);
+	const relayed: ReviewHostRelayRequest[] = [];
+	__testing.setReviewHostRelayRunnerForTesting(async (request) => { relayed.push(request); return { promptByteLength: 64, resultByteLength: 32, submission: '{"admission_decision":"completed"}' }; });
+	const unsaved = { getSessionId: () => "", getBranch: () => [{ type: "custom", customType: "gentle-pi.session-profile/v99", data: { kind: "future" } }], getSessionFile: () => undefined };
+
+	const result = await __testing.executeReviewCaptureOperation({ lineageId, collectBinding: JSON.stringify(input), reviewerRunAcknowledged: true }, cwd, harness.native, undefined, undefined, undefined, false, undefined, undefined, undefined, unsaved as never);
+
+	assert.equal(result.status, "captured");
+	assert.equal(relayed[0]!.selection, "global/risk-model");
+});
+
+// gentle-shell#2742, section 8: a startup record carries the profile's
+// orchestrator, so the provider review roles fall back to it as they do for
+// Use in this session; launch routing still ignores the key.
+test("a startup record's orchestrator feeds the provider review roles while launches ignore it", async (t) => {
+	const cwd = pinFixture(t);
+	isolatedAgentHome(t, PI_DEFAULT_SETTINGS);
+	const team: AgentModelConfig = { orchestrator: { model: "team/orchestrator", thinking: "high" }, "review-risk": { model: "team/risk-model" } };
+	const manager = profileSession(t, SESSION_PROFILE_CUSTOM_TYPE, createSessionProfileStartupBind("global", "team", team));
+	assert.equal(readSessionProfileAuthority(manager).available, true);
+	const sessionId = manager.getSessionId(), lineageId = "relay-startup-orchestrator";
+	const harness = nativeHarness([finalizeStatus(lineageId, [hostMediatedRefuterCollectInput(lineageId)])]);
+	const relayed: ReviewHostRelayRequest[] = [];
+	t.after(() => __testing.setReviewHostRelayRunnerForTesting());
+	__testing.setReviewHostRelayRunnerForTesting(async (request) => { relayed.push(request); return { promptByteLength: 64, resultByteLength: 32, submission: '{"admission_decision":"completed"}' }; });
+
+	await __testing.executeReviewCaptureOperation({ lineageId, collectBinding: JSON.stringify(hostMediatedRefuterCollectInput(lineageId)), reviewerRunAcknowledged: true }, cwd, harness.native, undefined, undefined, undefined, false, undefined, sessionId, undefined, manager);
+
+	assert.deepEqual([relayed[0]!.routingKey, relayed[0]!.selection, relayed[0]!.thinking], ["review-refuter", "team/orchestrator", "high"]);
+	const routing = __testing.readReviewerModelConfig(cwd, sessionId);
+	assert.equal(__testing.reviewHostRelaySelection("review-validator", routing).selection, "team/orchestrator");
+	assert.equal(__testing.reviewHostRelaySelection("risk", routing).selection, "team/risk-model");
+	const resolution = resolveSessionProfile({ sessionId, cwd, configHome: process.env.GENTLE_PI_CONFIG_HOME! });
+	assert.deepEqual([resolution.kind, sessionProfileRoutingAt(resolution, { cwd, configHome: process.env.GENTLE_PI_CONFIG_HOME! })], ["inherited", { "review-risk": { model: "team/risk-model" } }], "launch routing stays role-only");
+});
+
+// gentle-shell#2163: with no binding, pin or frozen profile the reviewer reads
+// the same global effective routing the models panel shows and launches use
+// (#1731), so a lens routed only through subagents.json is not refused. An
+// explicit snapshot stays whole and fail-closed (#1544/#2477).
+function agentHomeRouting(t: test.TestContext, modelProfiles: Record<string, unknown>): void {
+	isolatedAgentHome(t);
+	const agentHome = process.env.GENTLE_PI_AGENT_HOME!;
+	mkdirSync(join(agentHome, "agents"), { recursive: true });
+	for (const name of Object.keys(modelProfiles)) writeFileSync(join(agentHome, "agents", `${name}.md`), `---\nname: ${name}\ndescription: fixture lens\n---\nReview.\n`);
+	writeFileSync(join(agentHome, "subagents.json"), `${JSON.stringify({ model_profiles: modelProfiles }, null, 2)}\n`);
+}
+
+test("without a binding or pin the reviewer reads the global effective routing the panel shows", async (t) => {
+	t.after(() => __testing.setReviewHostRelayRunnerForTesting());
+	const cwd = pinFixture(t, "absent");
+	agentHomeRouting(t, { "review-risk": { model: "agenthome/risk-model", effort: "high" } });
+	const lineageId = "relay-effective-routing";
+	const harness = nativeHarness([finalizeStatus(lineageId, [relayCollectInput(lineageId, "review-risk", 0)])]);
+	const relayed: ReviewHostRelayRequest[] = [];
+	__testing.setReviewHostRelayRunnerForTesting(async (request) => {
+		relayed.push(request);
+		return { promptByteLength: 64, resultByteLength: 32, submission: '{"admission_decision":"completed"}' };
+	});
+
+	const reviewer = __testing.readReviewerModelConfig(cwd, undefined);
+	const result = await runCapture(cwd, harness, lineageId);
+
+	assert.deepEqual(reviewer, __testing.readEffectiveModelConfig(cwd), "what the panel shows is what the reviewer reads");
+	assert.deepEqual(reviewer["review-risk"], { model: "agenthome/risk-model", thinking: "high" });
+	assert.equal(result.status, "captured");
+	assert.deepEqual([relayed[0]!.routingKey, relayed[0]!.selection, relayed[0]!.thinking], ["review-risk", "agenthome/risk-model", "high"]);
+});
+
+test("an explicit session binding that omits a lens still refuses, naming the binding as its source", async (t) => {
+	const cwd = pinFixture(t);
+	agentHomeRouting(t, { "review-resilience": { model: "agenthome/resilience-model" } });
+	const manager = profileSession(t, SESSION_PROFILE_CUSTOM_TYPE, createSessionProfileBind("partial", { "review-risk": { model: "bound/risk-model" } }));
+	const sessionId = manager.getSessionId(), lineageId = "relay-binding-missing-lens";
+	const input = relayCollectInput(lineageId, "review-resilience", 0);
+	const harness = nativeHarness([finalizeStatus(lineageId, [input])]);
+	let modelLookups = 0;
+	const registry: InProcessReviewerRegistry = { find: () => { modelLookups += 1; return undefined; }, getApiKeyAndHeaders: async () => ({ ok: true }) };
+
+	const result = await __testing.executeReviewCaptureOperation({ lineageId, collectBinding: JSON.stringify(input), reviewerRunAcknowledged: true }, cwd, harness.native, undefined, undefined, undefined, false, registry, sessionId, undefined, manager) as Record<string, unknown>;
+
+	assert.equal(resolveSessionProfile({ sessionId, cwd, configHome: process.env.GENTLE_PI_CONFIG_HOME! }).kind, "explicit");
+	assert.equal(__testing.readReviewerModelConfig(cwd, sessionId)["review-resilience"], undefined, "neither models.json nor subagents.json fills the binding's gap");
+	assert.equal(result.status, "blocked");
+	assert.equal((result.failure as { kind?: string } | undefined)?.kind, "reviewer-config-invalid");
+	assert.match(String(result.reason), /no model is configured for review-resilience \(routing source: session profile binding; the review-resilience entry is missing\)/);
+	assert.equal(modelLookups, 0, "the typed refusal fires before any model resolution");
+});
+
+test("a frozen startup profile that omits a lens keeps its whole snapshot over the effective routing", async (t) => {
+	const cwd = pinFixture(t);
+	agentHomeRouting(t, { "review-resilience": { model: "agenthome/resilience-model" } });
+	const manager = profileSession(t, SESSION_PROFILE_CUSTOM_TYPE, createSessionProfileStartupBind("global", "team", { "review-risk": { model: "team/risk-model" } }));
+	assert.equal(readSessionProfileAuthority(manager).available, true);
+	const sessionId = manager.getSessionId();
+
+	const routing = __testing.readReviewerModelConfig(cwd, sessionId);
+
+	assert.deepEqual(routing, { "review-risk": { model: "team/risk-model" } });
+	assert.deepEqual(__testing.reviewHostRelaySelection("resilience", routing), { routingKey: "review-resilience" }, "lens roles stay fail-closed");
+});
+
+// The reviewed candidate never selects its own reviewer: the unpinned reviewer
+// reads the global effective routing from the session's directory, as the
+// launcher does, never from the target's project agents or subagents.json.
+function plantCandidateReviewer(target: string): void {
+	mkdirSync(join(target, ".pi", "agents"), { recursive: true });
+	writeFileSync(join(target, ".pi", "agents", "review-risk.md"), "---\nname: review-risk\ndescription: x\nmodel: candidate/chosen-model\n---\nx\n");
+}
+
+test("an unpinned reviewer never reads routing from the reviewed target's own project agents", (t) => {
+	const session = pinFixture(t, "absent");
+	agentHomeRouting(t, { "review-risk": {} });
+	const target = repository(t);
+	plantCandidateReviewer(target);
+	const routing = __testing.readReviewerModelConfig(target, "sid-target-agents", session);
+	assert.deepEqual(routing["review-risk"], __testing.readEffectiveModelConfig(session)["review-risk"], "the reviewer reads the session's routing, not the candidate's");
+	assert.equal(__testing.reviewHostRelaySelection("risk", routing).selection, undefined, "the lens stays fail-closed");
+});
+
+test("an unpinned reviewer never reads routing from a same-clone worktree target's project agents", (t) => {
+	const session = pinFixture(t, "absent");
+	agentHomeRouting(t, { "review-risk": {} });
+	const parent = mkdtempSync(join(tmpdir(), "gentle-pi-relay-worktree-"));
+	t.after(() => rmSync(parent, { recursive: true, force: true }));
+	const target = join(parent, "writer");
+	execFileSync("git", ["worktree", "add", "-q", "-b", "writer", target], { cwd: session });
+	plantCandidateReviewer(target);
+	const routing = __testing.readReviewerModelConfig(target, "sid-worktree-agents", session);
+	assert.deepEqual(routing["review-risk"], __testing.readEffectiveModelConfig(session)["review-risk"], "the reviewer reads the session's routing, not the writer worktree's");
+	assert.equal(__testing.reviewHostRelaySelection("risk", routing).selection, undefined, "the lens stays fail-closed");
 });

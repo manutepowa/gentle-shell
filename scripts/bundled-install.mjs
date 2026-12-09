@@ -383,13 +383,27 @@ const ownedRuntime = (directory, url, entry) => read(pathFor(process.platform).j
 // EACCES). Only those codes, and only on Windows, are retried after each
 // delay; a lock that never clears surfaces the original error.
 const WINDOWS_RENAME_RETRY_DELAYS_MS = [200, 400, 800, 1600];
+const retryable = (error, attempt, delays) => attempt < delays.length && ["EPERM", "EBUSY", "EACCES"].includes(error?.code);
 export async function renameWithWindowsRetry(from, to, { platform = process.platform, rename = renameSync, delays = WINDOWS_RENAME_RETRY_DELAYS_MS } = {}) {
 	if (platform !== "win32") return rename(from, to);
 	for (let attempt = 0; ; attempt += 1) {
 		try { return rename(from, to); }
 		catch (error) {
-			if (attempt >= delays.length || !["EPERM", "EBUSY", "EACCES"].includes(error?.code)) throw error;
+			if (!retryable(error, attempt, delays)) throw error;
 			await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+		}
+	}
+}
+/** renameWithWindowsRetry for the synchronous `current` swap and launcher
+ * replacement: the same schedule and error codes, sleeping with Atomics.wait.
+ */
+export function renameWithWindowsRetrySync(from, to, { platform = process.platform, rename = renameSync, delays = WINDOWS_RENAME_RETRY_DELAYS_MS } = {}) {
+	if (platform !== "win32") return rename(from, to);
+	for (let attempt = 0; ; attempt += 1) {
+		try { return rename(from, to); }
+		catch (error) {
+			if (!retryable(error, attempt, delays)) throw error;
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delays[attempt]);
 		}
 	}
 }
@@ -850,9 +864,12 @@ export function activeVersion(layout) {
 function readHistory(layout) {
 	return (read(layout.history) ?? "").split("\n").filter((id) => VERSION_ID.test(id) && !id.includes(".."));
 }
+function siblingTemp(path) {
+	return pathFor(process.platform).join(pathFor(process.platform).dirname(path), `.${pathFor(process.platform).basename(path)}-${randomBytes(6).toString("hex")}`);
+}
 /** Replaces `path` by one rename of a freshly written sibling. */
 function replaceAtomically(path, write) {
-	const temp = pathFor(process.platform).join(pathFor(process.platform).dirname(path), `.${pathFor(process.platform).basename(path)}-${randomBytes(6).toString("hex")}`);
+	const temp = siblingTemp(path);
 	try {
 		write(temp);
 		renameSync(temp, path);
@@ -861,28 +878,76 @@ function replaceAtomically(path, write) {
 		throw error;
 	}
 }
+/** replaceAtomically for a file a Windows scanner or a running process may hold
+ * for a moment (`current`, the launcher): the rename is retried like a runtime
+ * publication (renameWithWindowsRetrySync; `retry` carries its test seams).
+ */
+function replaceAtomicallyWithRetry(path, write, retry = {}) {
+	const temp = siblingTemp(path);
+	try {
+		write(temp);
+		renameWithWindowsRetrySync(temp, path, retry);
+	} catch (error) {
+		if (stat(temp)) unlinkSync(temp);
+		throw error;
+	}
+}
 
 /** Switches `current` to an installed version with one rename (a relative
  * symlink on POSIX, a pointer file on Windows) and records it first in the
- * activation history. Returns { id, previous }.
+ * activation history; a transient Windows lock on the swap is retried
+ * (`retry`: renameWithWindowsRetry's options). Returns { id, previous }.
  */
-export function activateVersion(layout, id) {
+export function activateVersion(layout, id, retry = {}) {
 	versionDirectory(layout, id);
 	if (!installedVersion(layout, id)) throw new Error(`${id} is not an installed version`);
 	const previous = activeVersion(layout);
-	replaceAtomically(layout.current, (temp) => {
+	replaceAtomicallyWithRetry(layout.current, (temp) => {
 		if (layout.currentKind === "symlink") symlinkSync(`versions/${id}`, temp);
 		else writeFileSync(temp, `${id}\n`, { flag: "wx", mode: 0o600 });
-	});
+	}, retry);
 	const history = [...new Set([id, ...(previous ? [previous] : []), ...readHistory(layout)])];
 	replaceAtomically(layout.history, (temp) => writeFileSync(temp, `${history.join("\n")}\n`, { flag: "wx", mode: 0o600 }));
 	return { id, previous };
 }
 
+const LEASES = ".leases";
+/** Records that this process runs from versions/<id>: an empty file
+ * versions/.leases/<id>.<pid>. pruneVersions keeps a version while any of its
+ * leases names a live process. Returns the function that removes the lease
+ * (the caller runs it when the process exits; it never throws, and a lease it
+ * or a crash leaves behind is removed by the next prune once its pid is gone).
+ */
+export function holdVersion(layout, id, { pid = process.pid } = {}) {
+	versionDirectory(layout, id);
+	const directory = pathFor(process.platform).join(layout.versions, LEASES);
+	mkdirSync(directory, { recursive: true, mode: 0o700 });
+	const lease = pathFor(process.platform).join(directory, `${id}.${pid}`);
+	writeFileSync(lease, "", { mode: 0o600 });
+	// Runs from an exit listener: a lease that cannot be removed stays for a later prune, like a crashed process's.
+	return () => {
+		try { rmSync(lease, { force: true }); } catch {}
+	};
+}
+/** Whether a live process holds versions/<id>; leases of gone processes are removed.
+ * A pid reused by another process only keeps the version longer.
+ */
+function versionHeld(layout, id) {
+	const directory = pathFor(process.platform).join(layout.versions, LEASES);
+	let held = false;
+	for (const name of (stat(directory) ? readdirSync(directory) : []).filter((entry) => entry.startsWith(`${id}.`) && /^[0-9]+$/.test(entry.slice(id.length + 1)))) {
+		if (processAlive(Number(name.slice(id.length + 1)))) held = true;
+		else rmSync(pathFor(process.platform).join(directory, name), { force: true });
+	}
+	return held;
+}
+
 /** Deletes installed versions beyond the active one and the most recently
  * activated others, `keep` in all. Nothing is deleted unless `current` names an
- * installed version; the active one, unfinished installs and any folder
- * without our marker are never deleted. Returns the deleted ids.
+ * installed version; the active one, unfinished installs, any folder without
+ * our marker and any version a live Gentle Shell process still runs from
+ * (holdVersion) are never deleted; a held one is pruned by a later run. Returns
+ * the deleted ids.
  */
 export function pruneVersions(layout, keep = 2) {
 	const active = activeVersion(layout);
@@ -891,7 +956,7 @@ export function pruneVersions(layout, keep = 2) {
 	for (const id of readHistory(layout)) if (kept.size < Math.max(keep, 1) && installedVersion(layout, id)) kept.add(id);
 	const removed = [];
 	for (const name of readdirSync(layout.versions).sort()) {
-		if (name.startsWith(".") || kept.has(name) || !VERSION_ID.test(name) || !installedVersion(layout, name)) continue;
+		if (name.startsWith(".") || kept.has(name) || !VERSION_ID.test(name) || !installedVersion(layout, name) || versionHeld(layout, name)) continue;
 		rmSync(versionDirectory(layout, name), { recursive: true });
 		removed.push(name);
 	}
@@ -1002,9 +1067,9 @@ function activateWithLauncher(layout, id, active, { module, next }) {
  * print exactly the release's gentle-pi and Pi before `current` switches; the
  * release's launcher is then written (a failure puts `current` back) and two
  * versions are kept (a pruning failure is only a warning). An already current
- * release changes nothing, and so does a release of the active Gentle Shell
- * whose Pi is older than the one `gentle-shell update --latest` installed (no
- * downgrade); any failure leaves `current` as it was and removes a version this
+ * release changes nothing. A newer active Pi is kept across Shell releases,
+ * without applying a different Pi's verified lockfile; any failure leaves
+ * `current` as it was and removes a version this
  * call installed. Returns { id, changed, previous?, removed?, warning? }.
  */
 export async function upgradeBundled({ layout, home, platform = layout.platform, arch = process.arch, env = {}, adapters, out = () => {} }) {
@@ -1018,10 +1083,26 @@ export async function upgradeBundled({ layout, home, platform = layout.platform,
 		out(`Gentle Shell ${shell} with Pi ${pi} is already current.`);
 		return { id, changed: false };
 	}
-	const activePi = piOfVersion(active, shell);
+	let activePi = null;
+	if (active) {
+		try {
+			if (!installedVersion(layout, active)) throw new Error("not installed");
+			const dependencies = JSON.parse(read(pathFor(process.platform).join(versionDirectory(layout, active), "package.json"))).dependencies;
+			const current = versionsOf({ shell: dependencies?.["gentle-pi"], pi: dependencies?.[PI_PACKAGE] });
+			if (current.id !== active) throw new Error("version mismatch");
+			activePi = current.pi;
+		} catch {
+			throw new Error(`the active version ${active} could not be verified; current stays as it is`);
+		}
+	}
 	if (activePi && newerVersion(activePi, pi)) {
-		out(`Gentle Shell ${shell} is current; Pi ${activePi} (installed with 'gentle-shell update --latest') is newer than this release's verified Pi ${pi}.`);
-		return { id: active, changed: false };
+		if (piOfVersion(active, shell)) {
+			out(`Gentle Shell ${shell} is current; Pi ${activePi} is newer than this release's verified Pi ${pi}.`);
+			return { id: active, changed: false };
+		}
+		out(`warning: keeping Pi ${activePi}, newer than this release's verified Pi ${pi}; installing without the release's verified lockfile. Gentle Shell features that rely on audited Pi internals may turn off.`);
+		return installAndActivate({ layout, home, platform, arch, env, adapters, out, manifest: { ...manifest, pi: activePi }, unverified: true, active,
+			success: `Upgraded to Gentle Shell ${shell} with Pi ${activePi} (from ${active}). Run 'gentle-shell upgrade --rollback' to switch back.` });
 	}
 	return installAndActivate({ layout, home, platform, arch, env, adapters, out, manifest, lockfile, active,
 		success: `Upgraded to Gentle Shell ${shell} with Pi ${pi} (from ${active ?? "no active version"}). Run 'gentle-shell upgrade --rollback' to switch back.` });
@@ -1032,11 +1113,25 @@ function piOfVersion(id, shell) {
 	const pi = typeof id === "string" && id.startsWith(`${shell}-`) ? id.slice(shell.length + 1) : "";
 	return SEMVER.test(pi) ? pi : null;
 }
-/** Whether version `a` is newer than `b` by major, minor and patch. */
+/** Semver precedence, including prereleases; callers already validated both versions. */
 function newerVersion(a, b) {
 	const [left, right] = [a, b].map((version) => SEMVER.exec(version).slice(1, 4).map(Number));
 	const index = left.findIndex((part, at) => part !== right[at]);
-	return index !== -1 && left[index] > right[index];
+	if (index !== -1) return left[index] > right[index];
+	const [preA, preB] = [a, b].map((version) => version.split("-").slice(1).join("-"));
+	if (!preA || !preB) return !preA && Boolean(preB);
+	const [partsA, partsB] = [preA.split("."), preB.split(".")];
+	for (let i = 0; i < Math.max(partsA.length, partsB.length); i += 1) {
+		if (partsA[i] === undefined) return false;
+		if (partsB[i] === undefined) return true;
+		if (partsA[i] === partsB[i]) continue;
+		const numericA = /^\d+$/.test(partsA[i]);
+		const numericB = /^\d+$/.test(partsB[i]);
+		if (numericA && numericB) return BigInt(partsA[i]) > BigInt(partsB[i]);
+		if (numericA !== numericB) return !numericA;
+		return partsA[i] > partsB[i];
+	}
+	return false;
 }
 
 /** Installs `manifest` beside the active version (with the release lockfile,
@@ -1188,7 +1283,7 @@ export function ensureLauncher(layout) {
 	}
 	if (existing && readFileSync(layout.launcher, "utf8") === text) return { written: false };
 	ensureDirectory(layout.bin, layout.platform);
-	replaceAtomically(layout.launcher, (temp) => {
+	replaceAtomicallyWithRetry(layout.launcher, (temp) => {
 		writeFileSync(temp, text, { flag: "wx", mode: 0o755 });
 		if (layout.platform !== "win32") chmodSync(temp, 0o755);
 	});

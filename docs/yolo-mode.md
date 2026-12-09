@@ -2,14 +2,14 @@
 
 > 🚀 **Full speed, destructive actions still ask.** YOLO lets the agent implement, commit, push and open PRs within the already authorized task without asking each time, which suits long autonomous runs. Destructive operations still require fresh confirmation; the one exception is recursive removal of the session's own temp scratch (see [Temp scratch removal](#temp-scratch-removal)).
 
-Use `/gentle:yolo enable` in the interactive primary Pi TUI to stop repeated permission questions for ordinary work **within your already authorized task**. YOLO is **OFF** unless you select it or save YOLO as the user-global default. [Normal, Auto and global defaults](permission-modes.md) are managed separately from the live-session toggle. The active status and a separate editor widget both say **🚀 YOLO ON 🔥 — destructive confirmations remain**, even when Gentle Shell hides its status layout.
+Use `/gentle:yolo` in the interactive primary Pi TUI to choose Normal, Auto, YOLO or Super Yolo for the current session. Select YOLO to stop repeated permission questions for ordinary work **within your already authorized task**. YOLO is **OFF** unless you select it or save YOLO as the user-global default. [Permission modes and global defaults](permission-modes.md) are managed separately from the live-session selection. The active status and a separate editor widget both say **🚀 YOLO ON 🔥 — destructive confirmations remain**, even when Gentle Shell hides its status layout.
 
 | Command | Effect |
 | --- | --- |
 | `/gentle:yolo enable` | Select YOLO for this live session and workspace/clone. |
 | `/gentle:yolo disable` | Select Normal immediately and clear the YOLO indicators; saved defaults stay unchanged. |
-| `/gentle:yolo status` | Show the current state without activating. |
-| `/gentle:yolo` | Open a menu titled **🚀 Gentle YOLO 🔥 — standing permission (current: ON\|OFF)** with `enable`, `disable` and `status`. Cancelling changes nothing. Without an interactive menu UI it behaves like `status`. |
+| `/gentle:yolo status` | Show YOLO or Super Yolo when active, otherwise **YOLO OFF**, without activating. |
+| `/gentle:yolo` | Choose `normal`, `auto`, `yolo` or `super-yolo` for this session. The menu shows the current mode and a short description of each choice. Cancelling changes nothing; without an interactive primary TUI it reports status instead. |
 
 Invalid arguments leave state unchanged.
 
@@ -17,16 +17,16 @@ The Session command palette also includes YOLO. Interactive selection requires a
 
 ## Super Yolo
 
-**💥 Super Yolo removes every permission prompt; the only line left is private material.** Select it with `/gentle:mode super-yolo` or save it for new sessions with `/gentle:mode default super-yolo`.
+**💥 Super Yolo removes every permission prompt; the only line left is private material.** Select it with `/gentle:yolo` or `/gentle:mode super-yolo`, or save it for new sessions with `/gentle:mode default super-yolo`.
 
 While it is active:
 
 - Every shell-guard confirmation is waived, data loss included: recursive `rm`, SQL drops, ordinary pushes, rebases, forced branch deletion, `npm publish` and configured guardrail `confirm`/`block` rules all run without dialogs. Code-level hard denies stay blocked (`git reset --hard`, forced clean, force push); see below.
 - The Auto classifier does not run.
-- The **sensitive-path guard stays hard-blocked**: `read`, `write` and `edit` of `.env` files, `.ssh`, keychains, `*.pem/*.key/*.p12/*.pfx`, `secrets/` directories and cloud credential files are refused in every mode, Super Yolo included.
+- The **sensitive-path guard stays on**: the `read`, `grep`, `find`, `ls`, `write` and `edit` tools refuse `.env` files, `.ssh`, keychains, `*.pem/*.key/*.p12/*.pfx`, `auth.json`, `secrets/` directories and cloud credential files in every mode, Super Yolo included. A shell command is judged as a whole line, and a sensitive path in it is blocked when the line contains a command that shows, copies, sends, opens, deletes or prints the environment (`cat`, `grep`, `cp`, `tar`, `scp`, `curl`, `git`, `vim`, `rm`, `printenv`, `env`, `xargs` and similar), `cd`/`pushd`, or `.`/`source` (env files excepted); when the path is under `.ssh` and the line contains a program that creates files there (`install`, `touch`, `mkdir`, `ssh-keygen`, `ssh-copy-id`); or when the path is a script rather than a path (`bash -c "true;cat key"`), the first word of a command, or a redirection target (`< .env`, `> .env`). Any other command may hand the file to a program, as in `docker compose --env-file .env.local up` or `ssh -i ~/.ssh/id_ed25519 host`, but a line that uses a secret file and also holds a reader (`docker compose --env-file .env.local logs app | tail -50`) is blocked as a whole: run the parts separately. The identity word of `ssh -i key host …` is exempt from the `.ssh` writer rule only, so `ssh -i key host npm install` passes. `printenv` and `env` are blocked, but not every way of printing the environment is: `export -p`, `declare`, `set` and `echo "$VAR"` after sourcing an env file pass. Other limits: the guard does not see a program not on the list that prints or sends a file, a write into `.ssh` through `docker run -v` or an unlisted program, a reader whose name is assembled at run time (`x=cat; $x .env`), an interpreter that receives the key as an argument, or what a program prints.
 - Code-level catastrophic denies remain: `rm -rf /`, `rm -rf ~`, `--no-preserve-root`, `git reset --hard`, forced clean and force push are blocked without a dialog.
 - `ask_user` tools, provider consent, maintenance/recovery authorization and opaque-token decisions are never automatically answered.
-- The `/gentle:yolo` toggle shows **ON** while Super Yolo is active and turning it off returns to Normal. Children never inherit Super Yolo; their bounded delegation and child guards are unchanged.
+- `/gentle:yolo status` identifies Super Yolo while it is active, and `/gentle:yolo disable` returns to Normal. Subagents of a Super Yolo session ask no permission questions either; child guards (destructive commands, sensitive paths) stay.
 
 Super Yolo is deliberate maximum autonomy for a workspace you accept the consequences of. The shell recognition remains lexical, not a sandbox: unrecognized script forms, custom tools and prompt injection can still reach destructive effects, and OS-level isolation remains your real containment boundary.
 

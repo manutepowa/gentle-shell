@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { DEFAULT_STAGES, runTestSuite } from "../scripts/run-test-suite.mjs";
+import { DEFAULT_STAGES, runTestSuite, unitTestConcurrency, unitTestStageCommand, UNIT_TEST_CONCURRENCY_CEILING } from "../scripts/run-test-suite.mjs";
 
 // #1285 requires that a stage-1 failure never suppresses later stages.
 // Orchestration tests use fake stages; CLI tests exercise real child processes.
@@ -125,6 +125,7 @@ console.log("ENV_PROBE=" + JSON.stringify({
   xdg: xdgPath ?? null,
   agents: Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase().startsWith("GENTLE_PI_AGENTS_"))),
   home,
+  shellMarker: process.env.GENTLE_SHELL_CONFIG_HOME ?? null,
   files: home && existsSync(home) ? readdirSync(home) : null,
   sentinel: process.env.TEST_ENV_SENTINEL,
   tmp: process.env.TMPDIR ?? null,
@@ -134,6 +135,7 @@ console.log("ENV_PROBE=" + JSON.stringify({
 	writeFileSync(stagesPath, JSON.stringify([
 		{ name: "unit-tests", command: `node "${probePath}"` },
 		{ name: "provider-contract", command: `node "${probePath}"` },
+		{ name: "runtime-harness", command: `node "${probePath}"` },
 	]));
 	const result = spawnSync(process.execPath, [runnerPath, stagesPath], {
 		encoding: "utf8", env: { ...process.env, ...env, TEST_ENV_SENTINEL: "preserved" },
@@ -142,9 +144,10 @@ console.log("ENV_PROBE=" + JSON.stringify({
 	assert.equal(result.stderr, "");
 	assert.match(result.stdout, /PASS  unit-tests/);
 	assert.match(result.stdout, /PASS  provider-contract/);
+	assert.match(result.stdout, /PASS  runtime-harness/);
 	const probes = result.stdout.split(/\r?\n/).filter((line) => line.startsWith("ENV_PROBE="))
 		.map((line) => JSON.parse(line.slice("ENV_PROBE=".length)));
-	assert.equal(probes.length, 2);
+	assert.equal(probes.length, 3);
 	for (const probe of probes) assert.equal(probe.sentinel, "preserved");
 	return probes;
 }
@@ -192,7 +195,7 @@ test("unit stage isolates the XDG ignore file; a hostile host ignore cannot hide
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 const cwd = mkdtempSync(join(tmpdir(), "gentle-pi-xdg-repo-"));
 const run = (...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
 run("init", "-b", "main");
@@ -218,6 +221,19 @@ test("unit stage strips inherited subagent context without changing later stages
 	const [unit, provider] = probeStageEnvironment(t, env);
 	assert.deepEqual(unit.agents, {});
 	for (const [key, value] of Object.entries(env)) assert.equal(provider.agents[key], value);
+});
+
+test("unit stage removes the launcher marker without changing later stages", (t) => {
+	const marker = mkdtempSync(join(tmpdir(), "gentle-pi-shell-marker-"));
+	t.after(() => rmSync(marker, { recursive: true, force: true }));
+	const sentinel = join(marker, "sentinel");
+	writeFileSync(sentinel, "untouched");
+	const [unit, provider, runtime] = probeStageEnvironment(t, { GENTLE_SHELL_CONFIG_HOME: marker });
+	assert.equal(unit.shellMarker, null);
+	assert.equal(provider.shellMarker, marker);
+	assert.equal(runtime.shellMarker, marker);
+	assert.equal(existsSync(unit.home), false);
+	assert.equal(readFileSync(sentinel, "utf8"), "untouched");
 });
 
 test("unit stage accepts an uncreated inherited config home without creating it", (t) => {
@@ -270,4 +286,131 @@ test("unit stage gets a private TMPDIR removed after the stage; later stages kee
 	assert.equal(unit.tmpExists, true, "the private TMPDIR exists while the stage runs");
 	assert.equal(existsSync(unit.tmp), false, "the private TMPDIR is removed after the stage");
 	assert.equal(provider.tmp, inherited);
+});
+
+test("long inherited TMPDIR permits a real unit socket and preserves later stage outputs and environments", (t) => {
+	const root = mkdtempSync(join(tmpdir(), "gentle-pi-long-tmp-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const inherited = join(root, "long".repeat(20), "temp".repeat(20));
+	mkdirSync(inherited, { recursive: true });
+	const marker = join(root, "shell-marker");
+	const callerConfig = join(root, "caller-config");
+	const xdg = join(root, "xdg");
+	const gitConfig = join(root, "gitconfig");
+	mkdirSync(marker);
+	mkdirSync(callerConfig);
+	mkdirSync(xdg);
+	writeFileSync(join(marker, "sentinel"), "untouched");
+	writeFileSync(gitConfig, "# caller config\n");
+
+	const stagesPath = writeStagesFile(t, []);
+	const dir = dirname(stagesPath);
+	const probePath = join(dir, "socket-probe.mjs");
+	const hostPath = join(dir, "runner-host.mjs");
+	writeFileSync(probePath, `
+import { mkdtempSync, statSync } from "node:fs";
+import { createConnection, createServer } from "node:net";
+import { availableParallelism, tmpdir } from "node:os";
+import { join } from "node:path";
+const name = process.argv[2];
+const env = process.env;
+const snapshot = { tmp: env.TMPDIR, home: env.GENTLE_PI_CONFIG_HOME, marker: env.GENTLE_SHELL_CONFIG_HOME ?? null,
+  gitGlobal: env.GIT_CONFIG_GLOBAL, gitNoSystem: env.GIT_CONFIG_NOSYSTEM, xdg: env.XDG_CONFIG_HOME };
+if (name === "unit") {
+  snapshot.mode = statSync(env.TMPDIR).mode & 0o777;
+  snapshot.socket = join(mkdtempSync(join(tmpdir(), "pulse-client-")), "native");
+  console.log("UNIT=" + JSON.stringify(snapshot));
+  const server = createServer(socket => socket.end("connected"));
+  server.once("error", error => { console.error("SOCKET_ERROR=" + error.code); process.exitCode = 7; });
+  server.listen(snapshot.socket, () => {
+    const client = createConnection(snapshot.socket);
+    let response = "";
+    client.on("data", chunk => { response += chunk; });
+    client.once("error", error => { console.error("CLIENT_ERROR=" + error.code); server.close(); process.exitCode = 7; });
+    client.once("end", () => { console.log("SOCKET=" + response); console.error("unit-stderr"); process.exitCode = 3; server.close(); });
+  });
+} else {
+  console.log(name.toUpperCase() + "=" + JSON.stringify(snapshot));
+  console.error(name + "-stderr");
+  process.exitCode = name === "provider" ? 4 : 0;
+}
+`);
+	const stages = [
+		{ name: "unit-tests", command: `node "${probePath}" unit` },
+		{ name: "provider-contract", command: `node "${probePath}" provider` },
+		{ name: "runtime-harness", command: `node "${probePath}" runtime` },
+	];
+	writeFileSync(stagesPath, JSON.stringify(stages));
+	writeFileSync(hostPath, `
+import { readFileSync } from "node:fs";
+import { runTestSuite } from ${JSON.stringify(new URL("../scripts/run-test-suite.mjs", import.meta.url).href)};
+const stages = JSON.parse(readFileSync(process.argv[2], "utf8"));
+const results = await runTestSuite(stages);
+console.log("RESULTS=" + JSON.stringify(results));
+process.exitCode = results.some(result => result.code !== 0) ? 1 : 0;
+`);
+	const result = spawnSync(process.execPath, [hostPath, stagesPath], {
+		encoding: "utf8",
+		env: { ...process.env, TMPDIR: inherited, GENTLE_PI_CONFIG_HOME: callerConfig, GENTLE_SHELL_CONFIG_HOME: marker,
+			GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "0", XDG_CONFIG_HOME: xdg },
+	});
+	assert.equal(result.status, 1);
+	const lines = result.stdout.split(/\r?\n/);
+	const value = (prefix: string) => {
+		const line = lines.find((item) => item.startsWith(`${prefix}=`));
+		assert.ok(line, `${prefix} output missing: ${result.stderr}`);
+		return JSON.parse(line.slice(prefix.length + 1));
+	};
+	const unit = value("UNIT");
+	const provider = value("PROVIDER");
+	const runtime = value("RUNTIME");
+	const results = value("RESULTS");
+	assert.deepEqual(results, [{ name: "unit-tests", code: 3 }, { name: "provider-contract", code: 4 }, { name: "runtime-harness", code: 0 }]);
+	assert.notEqual(unit.tmp, inherited);
+	assert.equal(dirname(dirname(unit.socket)), unit.tmp, "the socket uses the unit's private temp directory");
+	assert.ok(Buffer.byteLength(unit.socket) < 104, "the fixture socket path fits the shortest Unix socket limit");
+	assert.ok(process.platform === "win32" || (unit.mode & 0o077) === 0, "the unit temp directory is private on POSIX");
+	assert.equal(existsSync(unit.tmp), false, "the unit temp directory and socket fixture are removed after failure");
+	assert.equal(existsSync(unit.home), false, "the isolated config is removed after failure");
+	assert.equal(unit.marker, null);
+	assert.equal(unit.gitGlobal, join(unit.home, "empty.gitconfig"));
+	assert.equal(unit.gitNoSystem, "1");
+	assert.equal(unit.xdg, unit.home);
+	const inheritedEnv = { tmp: inherited, home: callerConfig, marker, gitGlobal: gitConfig, gitNoSystem: "0", xdg };
+	assert.deepEqual(provider, inheritedEnv);
+	assert.deepEqual(runtime, inheritedEnv);
+	assert.equal(existsSync(inherited), true);
+	assert.equal(existsSync(callerConfig), true);
+	assert.equal(readFileSync(join(marker, "sentinel"), "utf8"), "untouched");
+	assert.equal(readFileSync(gitConfig, "utf8"), "# caller config\n");
+	assert.equal(result.stderr, "unit-stderr\nprovider-stderr\nruntime-stderr\n");
+	assert.equal(result.stdout, [
+		"", `=== [unit-tests] ${stages[0].command} ===`, `UNIT=${JSON.stringify(unit)}`, "SOCKET=connected",
+		"", `=== [provider-contract] ${stages[1].command} ===`, `PROVIDER=${JSON.stringify(provider)}`,
+		"", `=== [runtime-harness] ${stages[2].command} ===`, `RUNTIME=${JSON.stringify(runtime)}`,
+		"", "=== test suite summary ===", "FAIL  unit-tests", "FAIL  provider-contract", "PASS  runtime-harness",
+		"2 stage(s) failed: unit-tests, provider-contract", `RESULTS=${JSON.stringify(results)}`, "",
+	].join("\n"));
+});
+
+// `node --test` defaults to one process per CPU. Inside a 3 GiB session job (the shipped
+// shell limits) that many workers are killed by the budget, so the stage states its own bound.
+test("the unit stage states a bounded test concurrency instead of one process per CPU", () => {
+	const command = unitTestStageCommand(4);
+	assert.equal(command, "node --experimental-strip-types --test --test-concurrency=4 tests/*.test.ts");
+	assert.match(DEFAULT_STAGES[0].command, /--test-concurrency=[1-9][0-9]*/, "the shipped stage is bounded");
+	const shipped = Number(DEFAULT_STAGES[0].command.match(/--test-concurrency=([0-9]+)/)[1]);
+	assert.ok(shipped >= 1 && shipped <= UNIT_TEST_CONCURRENCY_CEILING, `shipped concurrency ${shipped} stays inside the ceiling`);
+	assert.ok(shipped <= availableParallelism(), `shipped concurrency ${shipped} never exceeds the host parallelism`);
+});
+
+test("the concurrency bound follows the host, never the host's core count alone", () => {
+	assert.equal(unitTestConcurrency({}, 32), UNIT_TEST_CONCURRENCY_CEILING, "a 32-core host is capped");
+	assert.equal(unitTestConcurrency({}, 2), 2, "a small host keeps its own parallelism");
+	assert.equal(unitTestConcurrency({}, 1), 1);
+	assert.equal(unitTestConcurrency({}, 0), 1, "an unreadable parallelism still yields a usable value");
+	assert.equal(unitTestConcurrency({ GENTLE_SHELL_TEST_CONCURRENCY: "8" }, 32), 8, "an explicit bound is honoured");
+	assert.equal(unitTestConcurrency({ GENTLE_SHELL_TEST_CONCURRENCY: "99" }, 8), 8, "an explicit bound is clamped to the host");
+	assert.equal(unitTestConcurrency({ GENTLE_SHELL_TEST_CONCURRENCY: "0" }, 32), UNIT_TEST_CONCURRENCY_CEILING, "zero is not a bound");
+	assert.equal(unitTestConcurrency({ GENTLE_SHELL_TEST_CONCURRENCY: "many" }, 32), UNIT_TEST_CONCURRENCY_CEILING, "junk is not a bound");
 });

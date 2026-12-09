@@ -7,30 +7,36 @@ import { join } from "node:path";
 import test, { after, afterEach, type TestContext } from "node:test";
 import { initTheme, type ExtensionAPI, type ExtensionContext, type SlashCommandInfo, type SourceInfo } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, matchesKey, stripTerminalSequences as stripAnsi, TuiAltScreen, TuiMainScreen, VStack, visibleWidth, type Terminal, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
-import installGentleShell, { backgroundChangeRefreshesSettled, buildShellBarModel, createActiveProfileReader, changesShortcut, devBinaryCard, extractQueuedText, fetchCodexUsage, fetchNanUsage, loadFileDiff, shellGitRunner, openInExternalEditor, usageShortcut, GentlePromptEditor } from "../extensions/gentle-shell.ts";
+import installGentleShell, { backgroundChangeRefreshesSettled, buildShellBarModel, createFooterStatusMemo, createActiveProfileReader, changesShortcut, devBinaryCard, extractQueuedText, fetchCodexUsage, fetchNanUsage, loadFileDiff, shellGitRunner, openInExternalEditor, usageShortcut, GentlePromptEditor } from "../extensions/gentle-shell.ts";
 import { CODEX_USAGE_URL, NAN_QUOTA_URL, USAGE_SOURCE_EVENT, USAGE_SOURCE_SCHEMA } from "../lib/shell-usage.ts";
 import { bindSessionProfile, clearSessionProfileBinding, resetSessionProfileBindingsForTesting } from "../lib/session-profile-binding.ts";
 import { createVimEditorAdapter, isAuditedPiEditorVersion } from "../lib/vim-editor-adapter.ts";
 import { readFrozenInheritedProfile, resetFrozenInheritedProfilesForTesting } from "../lib/session-profile-freeze.ts";
+
+isolateProcessConfigHome();
 
 // Fixture sessions share ids across tests; the inherited-profile freeze is
 // process state keyed by session id (gentle-shell#1064 slice 3b-ii).
 afterEach(() => resetFrozenInheritedProfilesForTesting());
 import { buildCommandPaletteGroups } from "../lib/command-palette-catalog.ts";
 import { CHANGE_STATUS, DIFF_MAX_BYTES, DIFF_MAX_LINES, DIFF_TOO_LARGE } from "../lib/shell-changes.ts";
+import { isolateProcessConfigHome } from "./isolated-config-home.ts";
 import { sidebarPart, sidebarState, type SidebarRail } from "../lib/shell-sidebar.ts";
 import { installSidebar } from "../lib/shell-sidebar-layout.ts";
 import { renderTodoCard } from "../lib/shell-todo.ts";
-import type { ShellBarTheme } from "../lib/shell-bar.ts";
+import { renderShellBar, type ShellBarTheme } from "../lib/shell-bar.ts";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
 import { decodeReviewStatusV3 } from "../lib/review-integration-v2.ts";
 import { REVIEW_SIDEBAR_EVENT } from "../lib/review-sidebar-state.ts";
 import { isJobsSidebarSnapshot } from "../lib/jobs-sidebar-state.ts";
 import type { NativeReviewCli } from "../lib/native-review-cli.ts";
+import { chromeSurface, setChromeSurface } from "../lib/shell-panel.ts";
 import { DEFAULT_VISUAL_SETTINGS, DENSITY, VISUAL_PRESET, VISUAL_SCHEMA, resolveVisualSettings, visualPresetOf, writeVisualSettings } from "../lib/visual-customization-policy.ts";
 import { resolveAnimationPolicy } from "../lib/animation-policy.ts";
 import { resolveVimPolicy, writeVimPolicy } from "../lib/vim-policy.ts";
 import { resolveHistoryCapturePolicy, writeHistoryCapturePolicy } from "../lib/history-capture-policy.ts";
+import { resolveTpsSettings } from "../lib/tps-policy.ts";
+import { HERDR_TASK_SUMMARY_CHANGED, resolveHerdrTaskSummarySettings, writeHerdrTaskSummarySettings } from "../lib/herdr-task-summary-policy.ts";
 import { setBundledInstallForTesting } from "../lib/gentle-shell-bundled.ts";
 import { readBannerConfig } from "../extensions/startup-banner.ts";
 import { listVisualProfiles, saveVisualProfile } from "../lib/visual-profiles.ts";
@@ -40,6 +46,8 @@ import { resolveCardStyle, writeCardStyle } from "../lib/card-style-policy.ts";
 import { CARD_CONTENT, cardContent, resolveCardContent, setCardContent, writeCardContent } from "../lib/card-content-policy.ts";
 import { claimNotificationOwner } from "../lib/notification-service.ts";
 import { DEFAULT_NOTIFICATION_SETTINGS } from "../lib/notification-policy.ts";
+import { SUPER_YOLO_STATUS_TEXT, yoloBannerContent } from "../lib/yolo-session-policy.ts";
+import { statusV9 } from "./support/status-v9.ts";
 
 
 // Vim fixtures claim the installed pi-tui release, which the adapter gate
@@ -298,61 +306,128 @@ test("buildShellBarModel shortens the home directory and hides effort for non-re
 	assert.equal(built.branch, null);
 });
 
-test("buildShellBarModel reports auto effort for NaN models that manage their own depth", () => {
+test("the context gauge uses the active model's reserve, then the ordinary reserve, then Pi's default", () => {
+	const { pi } = fakePi();
+	const { ctx } = fakeContext();
+	const model = ctx.model!;
+	ctx.getContextUsage = () => ({ contextWindow: 1_048_576, tokens: 524_288, percent: 50 });
+	Object.assign(ctx.sessionManager, { getLeafId: () => "same-leaf" });
+	let compaction: ReturnType<ExtensionAPI["getSettings"]>["compaction"] = {
+		reserveTokens: 209_715,
+		modelOverrides: { [`${model.provider}/${model.id}`]: { reserveTokens: 419_430 } },
+	};
+	pi.getSettings = () => ({ compaction });
+	const memo = createFooterStatusMemo({
+		pi, ctx, footerData: { getGitBranch: () => null, getExtensionStatuses: () => new Map(),
+			getAvailableProviderCount: () => 1, onBranchChange: () => () => {} },
+		usage: () => undefined, profile: () => undefined, jobs: () => undefined, review: () => undefined,
+		tracker: () => ({ model: { files: [], added: 0, deleted: 0, digest: "empty" } as never, unbornRoots: [] }),
+		visualSettings: () => undefined, cardStyle: () => undefined,
+	});
+	const context = () => renderShellBar(memo.model(), plainTheme, 160)[0].split(" ⟡ ").find(segment => segment.startsWith("ctx "));
+	assert.equal(context(), "ctx ▰▰▰▰▱▱▱▱ 50% (105k to compact)");
+	// Same model ID, different provider: the override no longer applies.
+	ctx.model = { ...model, provider: "openai" };
+	assert.equal(context(), "ctx ▰▰▰▰▱▱▱▱ 50% (315k to compact)");
+	compaction = { modelOverrides: { [`${ctx.model.provider}/${ctx.model.id}`]: { keepRecentTokens: 33_000 } } };
+	assert.equal(context(), "ctx ▰▰▰▰▱▱▱▱ 50% (508k to compact)");
+	compaction = { ...compaction, enabled: false };
+	assert.equal(context(), "ctx ▰▰▰▰▱▱▱▱ 50% (compact off)");
+});
+
+test("invalid or unreadable compaction settings leave the context gauge usable without guessing a threshold", () => {
+	const { pi } = fakePi();
+	const { ctx } = fakeContext();
+	const footerData = { getGitBranch: () => null, getExtensionStatuses: () => new Map(),
+		getAvailableProviderCount: () => 1, onBranchChange: () => () => {} };
+	const modelKey = `${ctx.model!.provider}/${ctx.model!.id}`;
+	const context = () => renderShellBar(buildShellBarModel(pi, ctx, footerData), plainTheme, 160)[0].split(" ⟡ ").find(segment => segment.startsWith("ctx "));
+	for (const compaction of [
+		{ reserveTokens: -1, modelOverrides: { [modelKey]: { reserveTokens: 4000 } } },
+		{ reserveTokens: 4000, modelOverrides: { [modelKey]: { reserveTokens: 1.5 } } },
+		{ reserveTokens: 4000, modelOverrides: { [modelKey]: { keepRecentTokens: "bad" } } },
+		{ modelOverrides: { [modelKey]: null } },
+		{ enabled: "false" },
+	]) {
+		pi.getSettings = () => ({ compaction } as ReturnType<ExtensionAPI["getSettings"]>);
+		assert.equal(context(), "ctx ▰▰▰▰▱▱▱▱ 45% (? to compact)");
+	}
+	pi.getSettings = () => { throw new Error("settings unavailable"); };
+	assert.equal(context(), "ctx ▰▰▰▰▱▱▱▱ 45% (? to compact)");
+});
+
+test("the context gauge clamps headroom to zero at and above Pi's strict compaction boundary", () => {
+	const { pi } = fakePi();
+	pi.getSettings = () => ({ compaction: { reserveTokens: 419_430 } });
+	const { ctx } = fakeContext();
+	const footerData = { getGitBranch: () => null, getExtensionStatuses: () => new Map(),
+		getAvailableProviderCount: () => 1, onBranchChange: () => () => {} };
+	for (const [tokens, remaining] of [[629_145, 1], [629_146, 0], [629_147, 0]]) {
+		ctx.getContextUsage = () => ({ contextWindow: 1_048_576, tokens, percent: tokens / 1_048_576 * 100 });
+		const context = renderShellBar(buildShellBarModel(pi, ctx, footerData), plainTheme, 160)[0].split(" ⟡ ").find(segment => segment.startsWith("ctx "));
+		assert.equal(context, `ctx ▰▰▰▰▰▱▱▱ 60% (${remaining} to compact)`);
+	}
+	ctx.getContextUsage = () => ({ contextWindow: 1_048_576, tokens: null, percent: null });
+	const afterCompaction = renderShellBar(buildShellBarModel(pi, ctx, footerData), plainTheme, 160)[0];
+	assert.match(afterCompaction, /ctx ▱▱▱▱▱▱▱▱ \?% \(\? to compact\)/);
+});
+
+test("NaN and non-NaN shell bars show selected effort and refresh the memo on changes", () => {
 	const { pi } = fakePi();
 	const { ctx } = fakeContext();
 	const model = ctx.model as unknown as { id: string; provider: string };
-	model.provider = "nan";
-	model.id = "deepseek-v4-flash";
+	let effort: "medium" | "xhigh" | "off" = "medium";
+	pi.getThinkingLevel = () => effort;
 	const footerData = {
 		getGitBranch: () => null,
 		getExtensionStatuses: () => new Map(),
 		getAvailableProviderCount: () => 1,
 		onBranchChange: () => () => {},
 	};
-	assert.equal(buildShellBarModel(pi, ctx, footerData, { home: "/home/alan" }).effort, "auto");
-	// A NaN model that honors the level keeps reporting the selected one.
-	model.id = "glm5.3";
-	assert.equal(buildShellBarModel(pi, ctx, footerData, { home: "/home/alan" }).effort, "medium");
+	const memo = createFooterStatusMemo({
+		pi, ctx, footerData, usage: () => undefined, profile: () => undefined,
+		jobs: () => undefined, review: () => undefined,
+		tracker: () => ({ model: { files: [], added: 0, deleted: 0, digest: "empty" } as never, unbornRoots: [] }),
+		visualSettings: () => undefined, cardStyle: () => undefined,
+	});
+	for (const [provider, id] of [
+		["nan", "deepseek-v4-flash"], ["nan", "qwen3.8-flash"], ["nan", "mimo-v2.6-flash"],
+		["nan", "glm5.3"], ["openai", "deepseek-v4-flash"],
+	]) {
+		model.provider = provider;
+		model.id = id;
+		effort = "medium";
+		assert.equal(memo.model().effort, "medium");
+		assert.ok(renderShellBar(memo.model(), plainTheme, 120).join("\n").includes(`${id} · medium`));
+		const before = memo.key();
+		effort = "xhigh";
+		assert.notEqual(memo.key(), before, `${provider}/${id} must invalidate on effort change`);
+		assert.equal(memo.model().effort, "xhigh");
+		assert.ok(renderShellBar(memo.model(), plainTheme, 120).join("\n").includes(`${id} · xhigh`));
+		effort = "off";
+		assert.equal(memo.model().effort, "off");
+	}
 });
 
-test("a self-managing NaN model announces its automatic depth once per session", async () => {
+test("NaN startup, model selection and effort changes never announce an automatic depth", async () => {
 	const { pi, handlers } = fakePi();
-	gentleShell(pi, {});
+	gentleShell(pi, { GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: async () => { assert.fail("unexpected network"); } });
 	const { ctx, ui } = fakeContext();
-	const adaptive = { id: "qwen3.8-flash", provider: "nan", name: "Qwen 3.8 Flash", reasoning: true };
-	const budget = { id: "glm5.3", provider: "nan", name: "GLM 5.3", reasoning: true };
-	(ctx as unknown as { model: unknown }).model = adaptive;
 	const emit = async (event: string, payload: unknown) => {
 		for (const handler of handlers.get(event) ?? []) await handler(payload, ctx);
 	};
-	await emit("thinking_level_select", { type: "thinking_level_select", level: "high", previousLevel: "medium" });
-	assert.deepEqual(ui.notices.filter((notice) => notice.includes("automatically")), [
-		"Qwen 3.8 Flash chooses its reasoning depth automatically; the selected thinking level is accepted but does not change it.",
-	]);
-	// Re-selecting the same model or level never repeats the notice.
-	await emit("model_select", { type: "model_select", model: adaptive, previousModel: budget, source: "set" });
-	assert.equal(ui.notices.filter((notice) => notice.includes("automatically")).length, 1);
-	// A model that applies the level never announces.
-	(ctx as unknown as { model: unknown }).model = budget;
-	await emit("model_select", { type: "model_select", model: budget, previousModel: adaptive, source: "set" });
-	assert.equal(ui.notices.filter((notice) => notice.includes("automatically")).length, 1);
-});
-
-test("a session that starts on a self-managing NaN model announces it once", async () => {
-	const { pi, handlers } = fakePi();
-	gentleShell(pi, {});
-	const { ctx, ui } = fakeContext();
-	const adaptive = { id: "mimo-v2.6-flash", provider: "nan", name: "MiMo V2.6 Flash", reasoning: true };
-	(ctx as unknown as { model: unknown }).model = adaptive;
-	for (const handler of handlers.get("session_start") ?? []) await handler({}, ctx);
-	assert.deepEqual(ui.notices.filter((notice) => notice.includes("automatically")), [
-		"MiMo V2.6 Flash chooses its reasoning depth automatically; the selected thinking level is accepted but does not change it.",
-	]);
-	// A session that starts on a model which honors the level stays silent.
-	(ctx as unknown as { model: unknown }).model = { id: "gemma4", provider: "nan", name: "Gemma 4", reasoning: true };
-	for (const handler of handlers.get("session_start") ?? []) await handler({}, ctx);
-	assert.equal(ui.notices.filter((notice) => notice.includes("automatically")).length, 1);
+	try {
+		for (const id of ["deepseek-v4-flash", "qwen3.8-flash", "mimo-v2.6-flash"]) {
+			const model = { id, provider: "nan", name: id, reasoning: true };
+			(ctx as unknown as { model: unknown }).model = model;
+			await emit("session_start", {});
+			await emit("model_select", { type: "model_select", model, source: "set" });
+			await emit("thinking_level_select", { type: "thinking_level_select", level: "high", previousLevel: "medium" });
+		}
+		assert.deepEqual(ui.notices.filter((notice) => /automatically|does not change/i.test(notice)), []);
+	} finally {
+		await emit("session_shutdown", {});
+	}
 });
 
 test("gentleShell installs the footer on session_start when a UI exists", () => {
@@ -482,7 +557,7 @@ async function reviewSidebarHarness() {
 	ctx.cwd = process.cwd();
 	let sessionId = "shell-session";
 	ctx.sessionManager.getSessionId = () => sessionId;
-	const raw = JSON.parse(readFileSync(new URL("./fixtures/devbinary/status-v5-capture-result-submission.captured.json", import.meta.url), "utf8"));
+	const raw = statusV9(JSON.parse(readFileSync(new URL("./fixtures/devbinary/status-v5-capture-result-submission.captured.json", import.meta.url), "utf8")));
 	raw.action = "stop";
 	raw.projection.paths = ["src/fresh.ts"];
 	const status = decodeReviewStatusV3(raw);
@@ -638,7 +713,7 @@ test("jobs snapshots feed their own rail card, keep one compact fallback, and re
 		publish("shell-session", [{ id: "job-2", label: "Fresh tail", startedAt: 1, status: "exited", endedAt: Date.now(), exitCode: 0 }]);
 		tui.terminal.columns = 80;
 		assert.match(jobs.render(46).join("\n"), /Fresh tail/, "the finished tail still paints the card");
-		assert.doesNotMatch(statusbar.render(80).join("\n"), /⧗ 1 job/, "the compact count is running-only");
+		assert.doesNotMatch(header.render(80).join("\n"), /⧗ 1 job/, "the compact count is running-only");
 		tui.terminal.columns = 160;
 		publish("shell-session", [{ id: "job-0", label: "Stale tail", startedAt: 1, status: "exited", endedAt: 5, exitCode: 0 }]);
 		assert.doesNotMatch(jobs.render(46).join("\n"), /Stale tail/, "a finished job past the TTL paints nothing");
@@ -650,14 +725,15 @@ test("jobs snapshots feed their own rail card, keep one compact fallback, and re
 		state.active = false;
 		tui.terminal.columns = 80;
 		publish("shell-session", [{ id: "job-1", label: "CI for PR 1860", startedAt: 1 }]);
-		assert.match(statusbar.render(80).join("\n"), /1 job/, "the mobile status bar preserves the count of a running job");
+		assert.match(header.render(80).join("\n"), /1 job/, "the mobile top bar preserves the count of a running job");
+		assert.deepEqual(statusbar.render(80), [], "mobile top does not duplicate the jobs count below the input");
 		const before = jobs.render(46).join("\n");
 		publish("foreign", []);
 		publish("shell-session", [{ label: "invalid" }]);
 		assert.equal(jobs.render(46).join("\n"), before);
 		publish("shell-session", []);
 		assert.doesNotMatch(jobs.render(46).join("\n"), /Jobs|CI for PR/);
-		assert.doesNotMatch(statusbar.render(80).join("\n"), /1 job/);
+		assert.doesNotMatch(header.render(80).join("\n"), /1 job/);
 		publish("shell-session", [{ id: "job-2", label: "Build runtime", startedAt: 2 }]);
 		await fire(handlers, "session_start", ctx);
 		assert.doesNotMatch(state.parts.get("jobs")!.render(46).join("\n"), /Build runtime/);
@@ -672,6 +748,9 @@ test("the jobs snapshot validator admits the finished-tail statuses", () => {
 	assert.ok(isJobsSidebarSnapshot({ jobs: [{ id: "job-1", label: "Spawn failed", startedAt: 1, status: "failed", endedAt: 60_000, exitCode: null }] }));
 	assert.ok(isJobsSidebarSnapshot({ jobs: [{ id: "job-2", label: "Stopped", startedAt: 1, status: "stopped", endedAt: 2 }] }));
 	assert.equal(isJobsSidebarSnapshot({ jobs: [{ id: "job-3", label: "Bad", startedAt: 1, status: "exploded" }] }), false);
+	for (const explicitLabel of [42, null, {}, [], true]) {
+		assert.equal(isJobsSidebarSnapshot({ jobs: [{ id: "job-4", label: "Bad", explicitLabel, startedAt: 1 }] }), false);
+	}
 });
 
 test("hidden Status leaves only a jobs count in regular bottom and fullscreen header chrome", async (t) => {
@@ -719,9 +798,9 @@ test("the fullscreen Status rail and header refresh the effective agent profile 
 		assert.equal(typeof rail.digest, "function", "the Status card paints live state and must declare a digest");
 		assert.doesNotMatch(rail.render(46).join("\n"), /gpt-5\.5/, "model now lives in the header, not the Status card");
 
-		// Integrations exposes the same effective agent profile as the header.
+		// The bar carries the effective agent profile next to the model; Integrations no longer lists it.
 		const header = sidebarState(tui as unknown as TUI).parts.get("header") as SidebarRail;
-		assert.match(rail.render(46).join("\n"), /Agent profile: team/);
+		assert.doesNotMatch(rail.render(46).join("\n"), /Agent profile/);
 		assert.match(header.render(160).join("\n"), /team/);
 		const beforeProfile = header.digest?.();
 		const beforeRailProfile = live();
@@ -729,7 +808,6 @@ test("the fullscreen Status rail and header refresh the effective agent profile 
 		assert.notEqual(header.digest?.(), beforeProfile, "a profile switch changes the header digest");
 		assert.notEqual(live(), beforeRailProfile, "a profile switch changes the Status digest");
 		assert.match(header.render(160).join("\n"), /other/);
-		assert.match(rail.render(46).join("\n"), /Agent profile: other/);
 		profile = undefined;
 		assert.doesNotMatch(header.render(160).join("\n"), /team|other/);
 		assert.doesNotMatch(rail.render(46).join("\n"), /Agent profile:/);
@@ -917,7 +995,7 @@ test("profile polling refreshes both fullscreen surfaces only on change and stop
 	try {
 		const timer = intervals.find((entry) => entry.delay === 2000);
 		assert.ok(timer, "UI session installs the 2000ms profile refresh");
-		assert.match(status(), /Agent profile: team/, "Integrations shows the effective agent profile");
+		assert.doesNotMatch(status(), /Agent profile/, "Integrations no longer lists the profile; the bar does");
 		assert.match(header(), /team/);
 		const before = tui.requestRender.mock.callCount();
 		timer.tick();
@@ -927,7 +1005,7 @@ test("profile polling refreshes both fullscreen surfaces only on change and stop
 		timer.tick();
 		assert.equal(tui.requestRender.mock.callCount(), before + 1);
 		assert.match(header(), /other \(local\)/);
-		assert.match(status(), /Agent profile: other \(local\)/, "profile polling also refreshes Integrations");
+
 		timer.tick();
 		assert.equal(tui.requestRender.mock.callCount(), before + 1);
 		const afterBind = resolutions;
@@ -967,6 +1045,30 @@ test("gentleShell stays out of the way without a UI or when disabled", () => {
 const fakeTui = { terminal: { rows: 40, columns: 120 }, requestRender() {} };
 const editorTheme = { borderColor: (text: string) => text, selectList: {} };
 const fakeKeybindings = { matches: () => false };
+
+// Time-based cadence (fixes the render-count drift that froze or strobed the
+// working wave): repaints inside one pulse window must paint one identical
+// frame, and elapsed windows must advance the wave without any streaming
+// frame arriving.
+test("the working wave keeps time-based cadence across silent repaints", () => {
+	const roleFg = (role: string, text: string) => `<${role}>${text}</${role}>`;
+	let now = 0;
+	const editor = new GentlePromptEditor(fakeTui as never, editorTheme as never, fakeKeybindings as never, {
+		fg: roleFg, bold: (text: string) => text, requestRender() {}, pending: () => false, now: () => now,
+		doubleEscCancelEnabled: () => false, dispatchQueuedText() {}, tuiVersion: () => INSTALLED_PI,
+	});
+	try {
+		editor.setWorking(true);
+		now = 400;
+		const first = editor.render(80).join("\n");
+		const second = editor.render(80).join("\n");
+		assert.equal(second, first, "repaints within one pulse window paint one identical frame");
+		now = 480;
+		assert.notEqual(editor.render(80).join("\n"), first, "the next window advances the wave");
+	} finally {
+		editor.dispose();
+	}
+});
 
 test("panel control owns its rendered mouse cells across top rows and Vim modes", () => {
 	for (const vim of [false, true]) {
@@ -3173,7 +3275,7 @@ test("vim selector exposes enable, disable and status; status and cancellation d
  } finally { editor.dispose(); }
 });
 
-test("animations command reports without writing and switches the live watchdog", async (t) => {
+test("animations command reports without writing and switches the live animation timer", async (t) => {
 	const configHome = scopedDoubleEscCancelConfigHome(t);
 	const delays: number[] = [];
 	let active = 0;
@@ -3191,9 +3293,9 @@ test("animations command reports without writing and switches the live watchdog"
 	assert.match(ui.notices.at(-1)!, /animations: quality/);
 	assert.equal(existsSync(join(configHome, "animations.json")), false);
 	for (const handler of handlers.get("agent_start") ?? []) handler({}, ctx);
-	assert.deepEqual(delays, [2000, 1000]);
+	assert.deepEqual(delays, [2000, 80]);
 	await command.handler("performance", ctx);
-	assert.deepEqual(delays, [2000, 1000, 1000]);
+	assert.deepEqual(delays, [2000, 80, 1000]);
 	assert.equal(active, 2);
 	await command.handler("potato", ctx);
 	assert.equal(active, 1);
@@ -3202,7 +3304,7 @@ test("animations command reports without writing and switches the live watchdog"
 	await command.handler("invalid", ctx);
 	assert.equal(JSON.parse(readFileSync(join(configHome, "animations.json"), "utf8")).policy, "potato");
 	await command.handler("quality", ctx);
-	assert.deepEqual(delays, [2000, 1000, 1000, 1000]);
+	assert.deepEqual(delays, [2000, 80, 1000, 80]);
 	for (const handler of handlers.get("agent_settled") ?? []) handler({}, ctx);
 	assert.equal(active, 1);
 	editor.dispose();
@@ -3291,7 +3393,7 @@ test("animations with no argument opens a selectable menu and applies the chosen
 	assert.equal(existsSync(join(dismissHome, "animations.json")), false);
 });
 
-test("prompt installs the silence watchdog unref'd and releases it at settlement", async (t) => {
+test("prompt installs the working pulse timer unref'd and releases it at settlement", async (t) => {
 	const configHome = scopedDoubleEscCancelConfigHome(t);
 	writeFileSync(join(configHome, "animations.json"), '{"schema":"gentle-pi.animations/v1","policy":"quality"}');
 	const delays: number[] = [];
@@ -3309,7 +3411,7 @@ test("prompt installs the silence watchdog unref'd and releases it at settlement
 	const editor = installedPrompt(ctx, ui, handlers);
 	assert.equal(active, 1);
 	for (const handler of handlers.get("agent_start") ?? []) handler({}, ctx);
-	assert.deepEqual(delays, [2000, 1000]);
+	assert.deepEqual(delays, [2000, 80]);
 	assert.equal(unrefs, 2);
 	for (const handler of handlers.get("agent_settled") ?? []) handler({}, ctx);
 	assert.equal(active, 1);
@@ -3318,9 +3420,11 @@ test("prompt installs the silence watchdog unref'd and releases it at settlement
 	assert.equal(active, 0);
 });
 
-// gentle-shell#994: the working animation is render-driven. Frames the host
-// already paints while streaming advance the petal for free; a low-cadence
-// watchdog repaints only silent phases (long tool runs with no output).
+// Time-based working animation: the phase derives from elapsed working time
+// (workingTick), not render count — a burst of repaints inside one pulse
+// window paints one identical frame (#2643), and silent phases advance
+// through the policy's pulse timer (quality 80ms, performance 1000ms;
+// potato installs no timer and never animates).
 interface RecordedInterval { tick: () => void; delay: number; stopped: boolean }
 
 function recordIntervals(t: TestContext): RecordedInterval[] {
@@ -3338,7 +3442,7 @@ function petalGlyphOf(editor: GentlePromptEditor): string {
 	return stripAnsi(editor.render(60)[0]).match(/[✿❀❁✾]/)?.[0] ?? "";
 }
 
-test("streaming frames advance the working petal and the quality watchdog stays silent while renders flow", (t) => {
+test("streaming render bursts paint one identical working frame while the quality pulse keeps flowing", (t) => {
 	const configHome = scopedDoubleEscCancelConfigHome(t);
 	writeFileSync(join(configHome, "animations.json"), '{"schema":"gentle-pi.animations/v1","policy":"quality"}');
 	const intervals = recordIntervals(t);
@@ -3348,18 +3452,18 @@ test("streaming frames advance the working petal and the quality watchdog stays 
 	const { ctx, ui } = fakeContext();
 	const editor = installedPrompt(ctx, ui, handlers);
 	for (const handler of handlers.get("agent_start") ?? []) handler({}, ctx);
-	const watchdog = intervals.find((entry) => entry.delay === 1000);
-	assert.ok(watchdog, "working installs the 1000ms silence watchdog");
+	const pulse = intervals.find((entry) => entry.delay === 80);
+	assert.ok(pulse, "working installs the 80ms quality pulse timer");
 	const glyphs = [0, 1, 2, 3].map(() => petalGlyphOf(editor));
-	assert.ok(new Set(glyphs).size > 1, `each streamed frame must advance the petal, got ${glyphs.join("")}`);
+	assert.equal(new Set(glyphs).size, 1, `a render burst inside one window must paint one identical frame, got ${glyphs.join("")}`);
 	const before = renders.mock.callCount();
-	watchdog!.tick();
-	assert.equal(renders.mock.callCount(), before, "renders are already flowing, so the watchdog must not force one");
+	pulse!.tick();
+	assert.equal(renders.mock.callCount(), before + 1, "the pulse drives repaints at its cadence regardless of render traffic");
 	editor.dispose();
-	assert.equal(watchdog!.stopped, true);
+	assert.equal(pulse!.stopped, true);
 });
 
-test("silent working phases repaint only through the 1000ms watchdog window", (t) => {
+test("silent working phases repaint through the 80ms pulse window", (t) => {
 	const configHome = scopedDoubleEscCancelConfigHome(t);
 	writeFileSync(join(configHome, "animations.json"), '{"schema":"gentle-pi.animations/v1","policy":"quality"}');
 	const intervals = recordIntervals(t);
@@ -3370,20 +3474,19 @@ test("silent working phases repaint only through the 1000ms watchdog window", (t
 	const { ctx, ui } = fakeContext();
 	const editor = installedPrompt(ctx, ui, handlers);
 	for (const handler of handlers.get("agent_start") ?? []) handler({}, ctx);
-	const watchdog = intervals.find((entry) => entry.delay === 1000);
-	assert.ok(watchdog, "working installs the 1000ms silence watchdog");
+	const pulse = intervals.find((entry) => entry.delay === 80);
+	assert.ok(pulse, "working installs the 80ms quality pulse timer");
 	const baseline = petalGlyphOf(editor);
 	const before = renders.mock.callCount();
-	watchdog!.tick();
-	assert.equal(renders.mock.callCount(), before, "no frame painted within the window, but the window has not elapsed yet");
-	clock += 1000;
-	watchdog!.tick();
-	assert.equal(renders.mock.callCount(), before + 1, "silence past the window forces exactly one repaint");
-	assert.notEqual(petalGlyphOf(editor), baseline, "the watchdog advanced the petal tick");
-	const afterForced = renders.mock.callCount();
-	watchdog!.tick();
-	assert.equal(renders.mock.callCount(), afterForced, "the watchdog's own repaint counts as render traffic for the next window");
+	pulse!.tick();
+	assert.equal(renders.mock.callCount(), before + 1, "the pulse forces repaints while working, even in silence");
+	assert.equal(petalGlyphOf(editor), baseline, "inside one window the frame is stable");
+	clock += 80;
+	assert.notEqual(petalGlyphOf(editor), baseline, "each elapsed window advances the frame one step");
+	const stepped = petalGlyphOf(editor);
+	assert.equal(petalGlyphOf(editor), stepped, "the phase never drifts with render count");
 	editor.dispose();
+	assert.equal(pulse!.stopped, true);
 });
 
 test("potato installs no working watchdog and the petal never advances", (t) => {
@@ -3401,7 +3504,7 @@ test("potato installs no working watchdog and the petal never advances", (t) => 
 	editor.dispose();
 });
 
-test("the working watchdog is cleared on settlement and on dispose", (t) => {
+test("the working animation timer is cleared on settlement and on dispose", (t) => {
 	const configHome = scopedDoubleEscCancelConfigHome(t);
 	writeFileSync(join(configHome, "animations.json"), '{"schema":"gentle-pi.animations/v1","policy":"quality"}');
 	const intervals = recordIntervals(t);
@@ -3410,15 +3513,15 @@ test("the working watchdog is cleared on settlement and on dispose", (t) => {
 	const { ctx, ui } = fakeContext();
 	const editor = installedPrompt(ctx, ui, handlers);
 	for (const handler of handlers.get("agent_start") ?? []) handler({}, ctx);
-	const watchdog = intervals.filter((entry) => entry.delay === 1000).at(-1);
-	assert.ok(watchdog && !watchdog.stopped, "working keeps the watchdog armed");
+	const pulse = intervals.filter((entry) => entry.delay === 80).at(-1);
+	assert.ok(pulse && !pulse.stopped, "working keeps the pulse timer armed");
 	for (const handler of handlers.get("agent_settled") ?? []) handler({}, ctx);
-	assert.equal(watchdog!.stopped, true, "settlement must clear the watchdog");
+	assert.equal(pulse!.stopped, true, "settlement must clear the pulse timer");
 	for (const handler of handlers.get("agent_start") ?? []) handler({}, ctx);
-	const rearmWatchdog = intervals.filter((entry) => entry.delay === 1000).at(-1);
-	assert.ok(rearmWatchdog && rearmWatchdog !== watchdog && !rearmWatchdog.stopped, "the next turn re-arms a fresh watchdog");
+	const rearmPulse = intervals.filter((entry) => entry.delay === 80).at(-1);
+	assert.ok(rearmPulse && rearmPulse !== pulse && !rearmPulse.stopped, "the next turn re-arms a fresh pulse timer");
 	editor.dispose();
-	assert.equal(rearmWatchdog!.stopped, true, "dispose must clear the watchdog");
+	assert.equal(rearmPulse!.stopped, true, "dispose must clear the pulse timer");
 });
 
 // ---------------------------------------------------------------------------
@@ -3586,6 +3689,122 @@ test("customize History rows persist prompt history capture and keep stored hist
 	ui.overlayView!.handleInput("\x1b"); await pending;
 });
 
+test("customize Notifications rows persist the TPS usage notification toggle", async (t) => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	const { pi, commands } = fakePi();
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home });
+	const { ctx, ui, overlayReady } = fakeContext();
+	const pending = commands.get("gentle:customize")!.handler("", ctx);
+	await overlayReady;
+	// Missing policy file: enabled is the default, so OFF is offered and nothing is written yet.
+	assert.ok(findCustomizeRow(ui, "TPS usage notification: OFF"));
+	assert.equal(existsSync(join(home, "tps.json")), false, "highlighting never applies");
+	await customizeAction(ui, "TPS usage notification: OFF");
+	await new Promise<void>(resolve => setImmediate(resolve));
+	assert.equal(resolveTpsSettings({ gentlePiConfigHome: home }).settings.enabled, false);
+	assert.match(ui.notices.at(-1)!, /TPS usage notification: off/i);
+	assert.ok(findCustomizeRow(ui, "TPS usage notification: OFF (current)"));
+	await customizeAction(ui, "TPS usage notification: ON");
+	await new Promise<void>(resolve => setImmediate(resolve));
+	assert.equal(resolveTpsSettings({ gentlePiConfigHome: home }).settings.enabled, true);
+	assert.match(ui.notices.at(-1)!, /TPS usage notification: on/i);
+	ui.overlayView!.handleInput("\x1b"); await pending;
+});
+
+test("customize Layout offers explicit task summary choices without saving on navigation", async (t) => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	const { pi, commands } = fakePi();
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home });
+	const { ctx, ui, overlayReady } = fakeContext();
+	const pending = commands.get("gentle:customize")!.handler("", ctx);
+	await overlayReady;
+	try {
+		assert.ok(findCustomizeRow(ui, "Task summary: on (current)"));
+		assert.ok(findCustomizeRow(ui, "Task summary: off"));
+		const frame = ui.overlayView!.render(180).join("\n");
+		assert.match(frame, /Layout ·/);
+		assert.match(frame, /Task summary\s+● on\s+› off/);
+		assert.match(frame, /task summary published to terminal tools/i);
+		ui.overlayView!.handleInput("\x1b[D");
+		ui.overlayView!.handleInput("\x1b[C");
+		await new Promise<void>(resolve => setImmediate(resolve));
+		assert.equal(existsSync(join(home, "herdr-task-summary.json")), false);
+	} finally { ui.closeOverlay?.(); await pending; }
+});
+
+test("customize task summary persists only enabled then emits once per choice for the same home", async (t) => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	const options = { gentlePiConfigHome: home };
+	writeHerdrTaskSummarySettings({ enabled: true, summaryColor: "success", continuationColor: "warning" }, options);
+	const { pi, commands } = fakePi();
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home });
+	const events: unknown[] = [];
+	const saved: boolean[] = [];
+	pi.events.on(HERDR_TASK_SUMMARY_CHANGED, payload => {
+		events.push(payload);
+		saved.push(resolveHerdrTaskSummarySettings(options).settings.enabled);
+	});
+	const { ctx, ui, overlayReady } = fakeContext();
+	const pending = commands.get("gentle:customize")!.handler("", ctx);
+	await overlayReady;
+	try {
+		for (const enabled of [false, true]) {
+			await customizeAction(ui, `Task summary: ${enabled ? "on" : "off"}`);
+			assert.deepEqual(resolveHerdrTaskSummarySettings(options).settings, { enabled, summaryColor: "success", continuationColor: "warning" });
+			assert.ok(findCustomizeRow(ui, `Task summary: ${enabled ? "on" : "off"} (current)`));
+			assert.match(ui.notices.at(-1)!, /applies now.*active-task summary published to terminal tools/i);
+		}
+		assert.deepEqual(events, [{ configHome: home }, { configHome: home }]);
+		assert.deepEqual(saved, [false, true], "each listener sees the completed write");
+		assert.equal(existsSync(join(home, "visual-customization.json")), false);
+	} finally { ui.closeOverlay?.(); await pending; }
+});
+
+for (const [kind, bytes] of [["malformed", "{"], ["unreadable oversized", " ".repeat(4097)]] as const) {
+	test(`customize task summary refuses ${kind} storage without events or overwritten bytes`, async (t) => {
+		const home = scopedDoubleEscCancelConfigHome(t);
+		const file = join(home, "herdr-task-summary.json");
+		const { pi, commands } = fakePi();
+		gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home });
+		let events = 0;
+		pi.events.on(HERDR_TASK_SUMMARY_CHANGED, () => { events++; });
+		const { ctx, ui, overlayReady } = fakeContext();
+		const notices: Array<{ message: string; type: unknown }> = [];
+		const notify = ctx.ui.notify.bind(ctx.ui);
+		ctx.ui.notify = (message, type) => { notices.push({ message, type }); notify(message, type); };
+		const pending = commands.get("gentle:customize")!.handler("", ctx);
+		await overlayReady;
+		try {
+			// Re-read at activation: a file can become invalid while the card is open.
+			writeFileSync(file, bytes);
+			await customizeAction(ui, "Task summary: off");
+			assert.match(notices.at(-1)!.message, /malformed or unreadable task summary preference/i);
+			assert.equal(notices.at(-1)!.type, "error");
+			assert.equal(events, 0);
+			assert.equal(readFileSync(file, "utf8"), bytes);
+		} finally { ui.closeOverlay?.(); await pending; }
+	});
+}
+
+test("customize task summary leaves the previous Layout controls working independently", async (t) => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	const { pi, commands } = fakePi();
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home });
+	const { ctx, ui, overlayReady } = fakeContext();
+	const pending = commands.get("gentle:customize")!.handler("", ctx);
+	await overlayReady;
+	try {
+		assert.ok(findCustomizeRow(ui, "Task summary: off"));
+		for (const label of ["Preset: Light", "Status placement: bottom", "Header placement: split", "Density: compact", "Surface: tinted"]) await customizeAction(ui, label);
+		const settings = resolveVisualSettings({ gentlePiConfigHome: home }).settings;
+		assert.equal(settings.statusPlacement, "bottom");
+		assert.equal(settings.headerPlacement, "split");
+		assert.equal(settings.density, "compact");
+		assert.equal(settings.surface, "tinted");
+		assert.equal(existsSync(join(home, "herdr-task-summary.json")), false);
+	} finally { ui.closeOverlay?.(); await pending; }
+});
+
 test("customize Cards rows persist the card style and switch live conversation cards", async (t) => {
 	const home = scopedDoubleEscCancelConfigHome(t);
 	const found = cardStyle();
@@ -3628,23 +3847,23 @@ test("customize Cards rows persist the card content level and switch the live qu
 	t.after(() => setCardContent(previous));
 	const { pi, commands } = fakePi();
 	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home });
-	assert.equal(cardContent(), CARD_CONTENT.DEFAULT, "no preference file means default");
+	assert.equal(cardContent(), CARD_CONTENT.MINIMAL, "no preference file means minimal, the default");
 	const { ctx, ui, overlayReady } = fakeContext();
 	const pending = commands.get("gentle:customize")!.handler("", ctx);
 	await overlayReady;
-	assert.ok(findCustomizeRow(ui, "Card content: default (current)"));
-	assert.ok(findCustomizeRow(ui, "Card content: minimal"));
-	assert.equal(existsSync(join(home, "card-content.json")), false, "highlighting never applies");
-	await customizeAction(ui, "Card content: minimal");
-	await new Promise<void>(resolve => setImmediate(resolve));
-	assert.equal(resolveCardContent({ gentlePiConfigHome: home }).content, "minimal");
-	assert.equal(cardContent(), CARD_CONTENT.MINIMAL, "the live slot follows the choice");
-	assert.match(ui.notices.at(-1)!, /Card content: minimal/);
 	assert.ok(findCustomizeRow(ui, "Card content: minimal (current)"));
 	assert.ok(findCustomizeRow(ui, "Card content: default"));
+	assert.equal(existsSync(join(home, "card-content.json")), false, "highlighting never applies");
 	await customizeAction(ui, "Card content: default");
+	await new Promise<void>(resolve => setImmediate(resolve));
 	assert.equal(resolveCardContent({ gentlePiConfigHome: home }).content, "default");
-	assert.equal(cardContent(), CARD_CONTENT.DEFAULT);
+	assert.equal(cardContent(), CARD_CONTENT.DEFAULT, "the live slot follows the choice");
+	assert.match(ui.notices.at(-1)!, /Card content: default/);
+	assert.ok(findCustomizeRow(ui, "Card content: default (current)"));
+	assert.ok(findCustomizeRow(ui, "Card content: minimal"));
+	await customizeAction(ui, "Card content: minimal");
+	assert.equal(resolveCardContent({ gentlePiConfigHome: home }).content, "minimal");
+	assert.equal(cardContent(), CARD_CONTENT.MINIMAL);
 	ui.overlayView!.handleInput("\x1b"); await pending;
 });
 
@@ -3653,6 +3872,7 @@ test("T3 live style Cards action refreshes cached TODO and Status in both direct
 	const previous = cardStyle();
 	t.after(() => setCardStyle(previous));
 	writeCardStyle(CARD_STYLE.NEON, { gentlePiConfigHome: home });
+	writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, headerPlacement: "split" }, { gentlePiConfigHome: home });
 	const { pi, handlers, commands } = fakePi();
 	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home }, { activeProfile: () => "team" });
 	const { ctx, ui, overlayReady } = fakeContext();
@@ -3696,8 +3916,12 @@ test("T3 live style Cards action refreshes cached TODO and Status in both direct
 	// The wide chrome: the title row on top and one status bar row as the last layout entry.
 	const wide = root[node]() as unknown as { entries: { component: { render(width: number): string[] } }[] };
 	assert.equal(wide.entries.length, 3, "title row, transcript with the rail, status bar");
-	assert.match(stripAnsi(frame.header), /^ ✿ repo  \/repo .*team $/);
-	assert.match(stripAnsi(wide.entries[2]!.component.render(160).join("\n")), /^ main .*ctx .*usage/);
+	const [titleAbove, titleRow, titleBelow] = stripAnsi(frame.header).split("\n");
+	assert.match(titleRow!, /^ ✿ repo  \/repo .*Release notes $/, "the title row keeps the session; the profile rides the status bar");
+	assert.equal(titleAbove!.trim() + titleBelow!.trim(), "", "comfortable centers the title row between two margin rows");
+	const [statusMargin, statusRow, statusBelow] = stripAnsi(wide.entries[2]!.component.render(160).join("\n")).split("\n");
+	assert.equal(statusMargin!.trim() + statusBelow!.trim(), "", "and the status bar too");
+	assert.match(statusRow!, /^ main .*ctx .*usage/);
 	const neon = { ...frame };
 	paint();
 	assert.equal(todoRenders, 1, "unchanged frame uses cached TODO");
@@ -3983,7 +4207,7 @@ test("below-input header remains a fullscreen widget without the rail and follow
 	} finally { footer.dispose(); }
 });
 
-test("narrow fullscreen with a below-input header shows only the bottom bar, carrying the header's data and extension statuses", async (t) => {
+test("narrow fullscreen with a below-input header shows only the bottom bar, carrying the header's data without extension statuses", async (t) => {
 	const home = scopedDoubleEscCancelConfigHome(t);
 	const { pi, handlers, commands } = fakePi();
 	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home });
@@ -4003,12 +4227,12 @@ test("narrow fullscreen with a below-input header shows only the bottom bar, car
 		await customizeAction(ui, "Header placement: below-input");
 		assert.deepEqual(widget(tui, plainTheme).render(100), [], "no second status row below the input at narrow width");
 		const narrow = footer.render(100);
-		assert.equal(narrow.length, 2);
+		assert.equal(narrow.length, 1, "integrations live only in the rail");
 		assert.match(narrow[0]!, /Gentle Shell/, "bottom-only bar reuses the header row");
 		assert.match(narrow[0]!, /ctx .* 45%/);
 		assert.match(narrow[0]!, /\$0\.000 sub/);
 		assert.match(narrow[0]!, /usage/);
-		assert.match(narrow[1]!, /MCP: 2 servers/, "extension statuses survive on their own line");
+		assert.doesNotMatch(narrow.join("\n"), /MCP: 2 servers/, "no extension statuses in the bottom bar");
 		assert.ok(narrow.every((line) => visibleWidth(line) <= 100));
 		for (const width of [60, 80]) {
 			tui.terminal.columns = width;
@@ -4022,7 +4246,7 @@ test("narrow fullscreen with a below-input header shows only the bottom bar, car
 		tui.terminal.columns = 100;
 		await customizeAction(ui, "Status placement: hidden");
 		assert.deepEqual(footer.render(100), [], "hidden never paints a bottom bar");
-		assert.equal(widget(tui, plainTheme).render(100).length, 2, "with no bottom bar the below-input header stays");
+		assert.equal(widget(tui, plainTheme).render(100).length, 3, "with no bottom bar the below-input header stays, centered between its margin rows");
 		tui.mode = "regular";
 		await customizeAction(ui, "Status placement: bottom");
 		assert.equal(footer.render(100).length, 1, "regular mode keeps the compact bar");
@@ -4036,7 +4260,8 @@ test("T4d unified float footer uses one live owner and restores legacy Changes o
 	t.after(() => setCardStyle(previous));
 	const home = scopedDoubleEscCancelConfigHome(t);
 	writeCardStyle("float", { gentlePiConfigHome: home });
-	writeVisualSettings({ ...resolveVisualSettings({ gentlePiConfigHome: home }).settings, headerPlacement: "below-input" }, { gentlePiConfigHome: home });
+	// The painted float group is the tinted surface's.
+	writeVisualSettings({ ...resolveVisualSettings({ gentlePiConfigHome: home }).settings, headerPlacement: "below-input", surface: "tinted" }, { gentlePiConfigHome: home });
 	const { pi, handlers, commands } = fakePi([{ numstat: "2\t0\tlib/live.ts\n", porcelain: " M lib/live.ts\0" }, { numstat: "3\t0\tlib/live.ts\n", porcelain: " M lib/live.ts\0" }]);
 	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home });
 	const { ctx, ui, overlayReady } = fakeContext();
@@ -4055,7 +4280,7 @@ test("T4d unified float footer uses one live owner and restores legacy Changes o
 	const click = (x: number, y: number, width: number): TuiMouseEvent => ({ type: "click", button: "left", x, y, screenX: x, screenY: y, width, height: 6, shift: false, alt: false, ctrl: false } as TuiMouseEvent);
 	try {
 		const withoutChanges = footer.render(139);
-		assert.equal(withoutChanges.length, 5);
+		assert.equal(withoutChanges.length, 4, "the edge, padding, header row and padding; statuses stay in the rail");
 		assert.deepEqual(header.render(139), []);
 		const initialUsageX = stripAnsi(withoutChanges[2]!).indexOf("usage");
 		assert.equal(footer.handleMouse?.(click(initialUsageX, 3, 139)), undefined);
@@ -4067,10 +4292,10 @@ test("T4d unified float footer uses one live owner and restores legacy Changes o
 		for (const width of [139, 140, 240]) {
 			tui.terminal.columns = width;
 			const rows = footer.render(width);
-			assert.equal(rows.length, 6);
+			assert.equal(rows.length, 5, "edge, padding, Changes, header row and padding; statuses stay in the rail");
 			assert.match(stripAnsi(rows[2]!), /1 file · \+2 −0/);
 			assert.match(stripAnsi(rows[3]!), /Gentle Shell/);
-			assert.match(stripAnsi(rows[4]!), /^  MCP ready/);
+			assert.doesNotMatch(stripAnsi(rows.join("\n")), /MCP ready/);
 			assert.ok(rows.slice(1).every((row) => row.startsWith(bg)));
 			assert.deepEqual(changes.render(width), []);
 			assert.deepEqual(header.render(width), []);
@@ -4089,10 +4314,10 @@ test("T4d unified float footer uses one live owner and restores legacy Changes o
 		await changesSettled();
 		assert.notEqual(railHeader.digest!(), statusDigest, "Git changes update the grouped digest");
 		assert.match(stripAnsi(footer.render(240).join("\n")), /\+3 −0/);
-		assert.match(stripAnsi(footer.render(240).join("\n")), /MCP updated/);
+		assert.doesNotMatch(stripAnsi(footer.render(240).join("\n")), /MCP updated/, "statuses stay in the rail");
 		state.active = true;
 		state.ownsHost = () => true;
-		assert.deepEqual(footer.render(240), [""], "suppressed float footer leaves an unpainted exterior dock row");
+		assert.deepEqual(footer.render(240), [], "the below-input header follows the prompt, so the suppressed footer adds no exterior row");
 		assert.deepEqual(footer.render(9), [], "narrow fallback does not add spacing");
 		hasBackground = false;
 		assert.deepEqual(footer.render(240), [], "missing background retains the legacy dock");
@@ -4100,13 +4325,18 @@ test("T4d unified float footer uses one live owner and restores legacy Changes o
 		setCardStyle(CARD_STYLE.NEON);
 		assert.deepEqual(footer.render(240), [], "neon retains the legacy dock");
 		setCardStyle(CARD_STYLE.FLOAT);
-		const grouped = header.render(240);
-		assert.equal(grouped.length, 5, "rail owns statuses; widget owns Changes/header only");
+		// Beside the rail the below-input bar is the full-width bottom row, like split's
+		// status bar: the widget under the input steps aside.
+		assert.deepEqual(header.render(240), [], "the widget under the input steps aside");
+		assert.equal(header.handleMouse?.(click(2, 0, 240)), undefined);
+		const statusbar = state.parts.get("statusbar")!;
+		const grouped = statusbar.render(240);
+		assert.equal(grouped.length, 3, "rail owns statuses and Changes; the bottom row draws the centered chrome bar");
 		assert.doesNotMatch(stripAnsi(grouped.join("\n")), /MCP updated/);
 		assert.deepEqual(widget("gentle-shell-changes").render(240), []);
-		const usageX = stripAnsi(grouped[3]!).indexOf("usage");
-		assert.equal(header.handleMouse?.(click(usageX, 2, 240)), undefined);
-		assert.equal(header.handleMouse?.(click(usageX, 3, 240))?.handled, true);
+		const usageX = stripAnsi(grouped[1]!).indexOf("usage");
+		assert.equal(statusbar.handleMouse?.(click(usageX, 0, 240)), undefined, "the margin row is not a target");
+		assert.equal(statusbar.handleMouse?.(click(usageX, 1, 240))?.handled, true);
 		ui.closeOverlay?.();
 		state.active = false;
 		for (const width of [9, 10]) {
@@ -4134,20 +4364,22 @@ test("T4d unified float footer uses one live owner and restores legacy Changes o
 		await overlayReady;
 		for (let attempt = 0; attempt < 100 && ui.overlayView === previousView; attempt++) await new Promise<void>((resolve) => setTimeout(resolve, 5));
 		await customizeAction(ui, "Status placement: hidden");
-		assert.deepEqual(footer.render(240), [""], "hidden float status retains exterior dock spacing");
-		assert.equal(header.render(240).length, 5);
+		assert.deepEqual(footer.render(240), [], "the below-input header still follows the prompt with Status hidden: no exterior row");
+		// Status hidden draws the chrome bar too: a margin row, then the status bar row.
+		assert.equal(header.render(240).length, 3);
+		assert.match(stripAnsi(header.render(240)[1]!), /ctx .*usage/);
 		assert.doesNotMatch(stripAnsi(header.render(240).join("\n")), /MCP updated/);
+		assert.equal(widget("gentle-shell-changes").render(240).length, 1, "Changes keep their own row beside a chrome bar");
 		await customizeAction(ui, "Section changes: hidden");
-		assert.equal(header.render(240).length, 4);
+		assert.equal(header.render(240).length, 3);
 		assert.equal(ui.widgets.has("gentle-shell-changes"), false);
 		await customizeAction(ui, "Section changes: shown");
 		await customizeAction(ui, "Header placement: top");
 		assert.deepEqual(header.render(240), []);
 		assert.equal(widget("gentle-shell-changes").render(240).length, 1, "top placement restores standalone Changes");
 		const above = railHeader.render(240);
-		assert.equal(above.length, 4);
-		assert.match(stripAnsi(above[1]!), /Gentle Shell/);
-		assert.equal(stripAnsi(above[3]!), "▔".repeat(240));
+		assert.equal(above.length, 3, "the top chrome bar centered between two margin rows");
+		assert.match(stripAnsi(above[1]!), /ctx .*usage/);
 		ui.overlayView!.handleInput("\x1b");
 		await pending;
 	} finally {
@@ -5326,7 +5558,11 @@ test("registered canonical root governs real Git discovery, status and diff desp
 	// Pi exec has no env option and inherits routing. Model that boundary with
 	// a child-only env, without changing this test process's environment.
 	h.pi.exec = ((command: string, args: string[], options: { timeout?: number } = {}) => new Promise((resolve) => {
-		execFile(command, args, { env: poisoned, encoding: "utf8", timeout: options.timeout, maxBuffer: Infinity }, (error, stdout, stderr) => resolve({ stdout, stderr, code: error ? typeof error.code === "number" ? error.code : 1 : 0, killed: Boolean(error?.killed) }));
+		execFile(command, args, { env: poisoned, encoding: "utf8", timeout: options.timeout, maxBuffer: Infinity }, (error, stdout, stderr) => {
+			// Pi 1.5's ExecResult adds `truncated`; an unbounded maxBuffer never truncates. A named object keeps Pi 1.4's narrower type from rejecting it.
+			const result = { stdout, stderr, code: error ? typeof error.code === "number" ? error.code : 1 : 0, killed: Boolean(error?.killed), truncated: false };
+			resolve(result);
+		});
 	})) as ExtensionAPI["exec"];
 	const { ctx, ui, overlayReady } = fakeContext();
 	(ctx as unknown as { cwd: string }).cwd = selected;
@@ -5377,6 +5613,76 @@ test("loadFileDiff asks git for a HEAD diff, or a no-index diff for untracked fi
 	]);
 });
 
+test("loadFileDiff discards partial output after the shell Git deadline", async (t) => {
+	for (const { status, exitCode, error, expectedArgs } of [
+		{ status: CHANGE_STATUS.MODIFIED, exitCode: 0, error: null, expectedArgs: ["diff", "HEAD", "--", "file.txt"] },
+		{ status: CHANGE_STATUS.UNTRACKED, exitCode: null, error: Object.assign(new Error("different"), { code: 1 }), expectedArgs: ["diff", "--no-index", "--", "/dev/null", "file.txt"] },
+	]) {
+		await t.test(status, async (t) => {
+			t.mock.timers.enable({ apis: ["setTimeout"] });
+			const events: string[] = [];
+			const partial = "@@ -0,0 +1 @@\n+partial";
+			let calledArgs: readonly string[] = [];
+			const fake = ((command: string, args: readonly string[], options: Record<string, unknown>, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
+				void command; void options;
+				calledArgs = args;
+				return {
+					pid: 8, exitCode, signalCode: null,
+					kill() { events.push("kill"); },
+					stdout: { destroy() { events.push("stdout"); callback(error, partial, ""); } },
+					stderr: { destroy() { events.push("stderr"); } },
+				} as unknown as import("node:child_process").ChildProcess;
+			}) as typeof import("node:child_process").execFile;
+			const run = shellGitRunner("/repo", {}, fake, Infinity, () => events.push("tree"));
+			const diff = loadFileDiff(async (args) => {
+				const result = await run(args);
+				assert.equal(result.code, 1);
+				assert.equal(result.stdout, partial, "diagnostic output remains available to other consumers");
+				return result;
+			}, { path: "file.txt", added: 1, deleted: 0, status });
+			t.mock.timers.tick(5_000);
+			t.mock.timers.tick(1_000);
+			assert.deepEqual(calledArgs, ["-C", "/repo", ...expectedArgs]);
+			assert.deepEqual(events, exitCode === null ? ["tree", "kill", "stdout", "stderr"] : ["stdout", "stderr"]);
+			assert.equal(await diff, "", "a timed-out partial diff must not be displayed");
+		});
+	}
+});
+
+test("loadFileDiff discards partial output after execFile's deadline", { skip: process.platform === "win32" }, async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const partial = "@@ -0,0 +1 @@\n+partial";
+	const fake = ((command: string, args: readonly string[], options: { timeout?: number }, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
+		void command; void args;
+		assert.equal(options.timeout, 5_000);
+		setTimeout(() => callback(Object.assign(new Error("timed out"), { code: null, killed: true, signal: "SIGTERM" }), partial, ""), options.timeout);
+	}) as typeof import("node:child_process").execFile;
+	const run = shellGitRunner("/repo", {}, fake);
+	const diff = loadFileDiff(async (args) => {
+		const result = await run(args);
+		assert.equal(result.code, 1);
+		assert.equal(result.stdout, partial);
+		return result;
+	}, { path: "file.txt", added: 1, deleted: 0, status: CHANGE_STATUS.MODIFIED });
+	t.mock.timers.tick(5_000);
+	assert.equal(await diff, "", "a timed-out partial diff must not be displayed");
+});
+
+test("loadFileDiff preserves completed shell Git results and bounded output", async () => {
+	for (const { status, error, stdout, expected } of [
+		{ status: CHANGE_STATUS.MODIFIED, error: null, stdout: "+tracked\n", expected: "+tracked\n" },
+		{ status: CHANGE_STATUS.UNTRACKED, error: Object.assign(new Error("different"), { code: 1 }), stdout: "+new\n", expected: "+new\n" },
+		{ status: CHANGE_STATUS.MODIFIED, error: Object.assign(new Error("max buffer"), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }), stdout: "+partial", expected: DIFF_TOO_LARGE },
+	]) {
+		const fake = ((command: string, args: readonly string[], options: Record<string, unknown>, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
+			void command; void args; void options;
+			callback(error, stdout, "");
+		}) as typeof import("node:child_process").execFile;
+		const run = shellGitRunner("/repo", {}, fake, DIFF_MAX_BYTES, () => assert.fail("completed Git must not be killed"));
+		assert.equal(await loadFileDiff(run, { path: "file.txt", added: 1, deleted: 0, status }), expected);
+	}
+});
+
 test("loadFileDiff replaces one oversized diff with a short open-in-editor line", async () => {
 	const answer = (stdout: string, truncated?: boolean) => async () => ({ stdout, code: 0, ...(truncated ? { truncated } : {}) });
 	const file = { path: "big.ts", added: 1, deleted: 0, status: CHANGE_STATUS.MODIFIED };
@@ -5404,6 +5710,169 @@ test("shell Git runner hides initial and repeated background polling children", 
 		assert.equal(call.options.shell, false);
 		assert.equal(call.options.windowsHide, true);
 	}
+});
+
+// #927: on Windows a status scan that passes the timeout leaves its real work
+// running in a git descendant, because Node's own timeout kill reaches only the
+// direct child. The shell runner must kill the whole tree itself, so repeated
+// timeouts cannot pile up orphaned git.exe processes until RAM is exhausted.
+test("a shell Git scan that passes its timeout kills the whole process tree", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const killed: number[] = [];
+	const kill = (pid: number) => killed.push(pid);
+	const fake = (answer: (callback: (error: Error | null, stdout: string, stderr: string) => void) => void, pid: number) => ((command: string, args: readonly string[], options: Record<string, unknown>, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
+		void command; void args; void options;
+		answer(callback);
+		return { pid, exitCode: null, signalCode: null, kill() {} } as unknown as import("node:child_process").ChildProcess;
+	}) as typeof import("node:child_process").execFile;
+
+	// A scan that never answers is tree-killed once the timeout elapses.
+	void shellGitRunner("/big-repo", { PATH: process.env.PATH }, fake(() => {}, 4242), Infinity, kill)(["status", "--porcelain=v1", "--untracked-files=all", "-z"]);
+	assert.deepEqual(killed, [], "nothing is killed before the timeout");
+	t.mock.timers.tick(60_000);
+	assert.deepEqual(killed, [4242], "the timed-out scan kills its whole process tree");
+
+	// A scan that answers never arms the killer at all, even long after.
+	await shellGitRunner("/big-repo", { PATH: process.env.PATH }, fake((callback) => callback(null, "", ""), 7), Infinity, kill)(["status"]);
+	t.mock.timers.tick(60_000);
+	assert.deepEqual(killed, [4242], "a completed scan never kills a tree");
+});
+
+// A descendant that inherited the pipes can hold a timed-out scan open after the
+// direct child exits, so the runner cuts them instead of waiting forever.
+test("a timed-out scan whose child never exits has its pipes cut", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const events: string[] = [];
+	const hung = ((command: string, args: readonly string[], options: Record<string, unknown>, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
+		void command; void args; void options; void callback;
+		return {
+			pid: 5,
+			exitCode: null,
+			signalCode: null,
+			kill() { events.push("kill"); },
+			stdout: { destroy() { events.push("stdout"); } },
+			stderr: { destroy() { events.push("stderr"); } },
+		} as unknown as import("node:child_process").ChildProcess;
+	}) as typeof import("node:child_process").execFile;
+
+	void shellGitRunner("/big-repo", { PATH: process.env.PATH }, hung, Infinity, () => events.push("tree"))(["status"]);
+	t.mock.timers.tick(5_000);
+	assert.deepEqual(events, ["tree"], "the tree kill lands when the scan passes its timeout");
+	t.mock.timers.tick(5_000);
+	assert.deepEqual(events, ["tree", "kill", "stdout", "stderr"], "then the pipes are cut so the scan can settle");
+});
+
+// Cutting the pipes makes execFile report the dead child's own exit code, so a
+// timed-out scan can arrive as a clean exit with a truncated porcelain. The
+// deadline has to win over that: a partial inventory must never read as success.
+test("a timed-out scan that ends with exit 0 still reports failure", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	let answer: ((error: Error | null, stdout: string, stderr: string) => void) | undefined;
+	const fake = ((command: string, args: readonly string[], options: Record<string, unknown>, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
+		void command; void args; void options;
+		answer = callback;
+		return {
+			pid: 8,
+			exitCode: null,
+			signalCode: null,
+			kill() {},
+			stdout: { destroy() { answer?.(null, "partial porcelain", ""); } },
+			stderr: { destroy() {} },
+		} as unknown as import("node:child_process").ChildProcess;
+	}) as typeof import("node:child_process").execFile;
+
+	const scan = shellGitRunner("/big-repo", { PATH: process.env.PATH }, fake, Infinity, () => {})(["status", "--porcelain=v1", "-z"]);
+	t.mock.timers.tick(5_000);
+	t.mock.timers.tick(5_000);
+	const result = await scan;
+	assert.equal(result.code, 1, "a scan that passed its deadline is a failure, not a partial success");
+	assert.equal(result.stdout, "partial porcelain", "the partial output is still available for diagnostics");
+});
+
+test("a timed-out scan whose direct child already exited skips the tree kill", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const events: string[] = [];
+	let answer: ((error: Error | null, stdout: string, stderr: string) => void) | undefined;
+	// execFile answers only once every inherited pipe has closed, so the scan
+	// must stay pending until the last one is cut.
+	const closed = new Set<string>();
+	const cutPipe = (name: "stdout" | "stderr") => {
+		events.push(name);
+		closed.add(name);
+		if (closed.size === 2) answer?.(null, "", "");
+	};
+	let settled = false;
+	// taskkill walks the tree from a live parent, so with the direct child gone
+	// the call can only answer "process not found": the pipes are all that is left.
+	const exited = ((command: string, args: readonly string[], options: Record<string, unknown>, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
+		void command; void args; void options;
+		answer = callback;
+		return {
+			pid: 6,
+			exitCode: 0,
+			signalCode: null,
+			kill() { events.push("kill"); },
+			stdout: { destroy() { cutPipe("stdout"); } },
+			stderr: { destroy() { cutPipe("stderr"); } },
+		} as unknown as import("node:child_process").ChildProcess;
+	}) as typeof import("node:child_process").execFile;
+
+	const scan = shellGitRunner("/big-repo", { PATH: process.env.PATH }, exited, Infinity, () => events.push("tree"))(["status"]);
+	void scan.then(() => { settled = true; });
+	t.mock.timers.tick(5_000);
+	assert.deepEqual(events, [], "an exited direct child is not killed again");
+	await Promise.resolve();
+	assert.equal(settled, false, "the deadline alone does not settle the scan while a pipe is open");
+	t.mock.timers.tick(5_000);
+	assert.deepEqual(events, ["stdout", "stderr"], "the pipes are still cut so the scan can settle");
+	assert.equal((await scan).code, 1, "a timed-out scan stays a failure after the pipes are cut");
+});
+
+// The next two edge cases come from #1691 by @dnlrsls: a spawn that fails
+// before or after the child exists must settle as a failed scan and never
+// leave a deadline armed to tree-kill a process that was never running.
+test("a shell Git scan whose spawn throws synchronously resolves as a failure without killing", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const killed: number[] = [];
+	const throwing = ((command: string, args: readonly string[], options: Record<string, unknown>, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
+		void command; void args; void options; void callback;
+		throw new Error("spawn failed");
+	}) as unknown as typeof import("node:child_process").execFile;
+
+	for (const killer of [(pid: number) => killed.push(pid), undefined]) {
+		const result = await shellGitRunner("/repo", { PATH: process.env.PATH }, throwing, Infinity, killer)(["status"]);
+		assert.equal(result.code, 1, "a spawn that throws is a failed scan, not a rejected promise");
+		assert.equal(result.stdout, "");
+	}
+	t.mock.timers.tick(60_000);
+	assert.deepEqual(killed, [], "no deadline is left to kill a tree that never started");
+});
+
+test("a shell Git scan whose spawn errors asynchronously before the deadline never kills the tree", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const events: string[] = [];
+	let answer: ((error: Error | null, stdout: string, stderr: string) => void) | undefined;
+	const fake = ((command: string, args: readonly string[], options: Record<string, unknown>, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
+		void command; void args; void options;
+		answer = callback;
+		return {
+			pid: 9,
+			exitCode: null,
+			signalCode: null,
+			kill() { events.push("kill"); },
+			stdout: { destroy() { events.push("stdout"); } },
+			stderr: { destroy() { events.push("stderr"); } },
+		} as unknown as import("node:child_process").ChildProcess;
+	}) as typeof import("node:child_process").execFile;
+
+	const scan = shellGitRunner("/repo", { PATH: process.env.PATH }, fake, Infinity, () => events.push("tree"))(["status"]);
+	t.mock.timers.tick(1_000);
+	answer?.(Object.assign(new Error("spawn git ENOENT"), { code: "ENOENT" }), "", "");
+	const result = await scan;
+	assert.equal(result.code, 1, "an asynchronous spawn error is a failed scan");
+	assert.equal(result.timedOut, undefined, "the scan failed before its deadline");
+	t.mock.timers.tick(60_000);
+	assert.deepEqual(events, [], "the deadline was cleared, so nothing is killed or cut");
 });
 
 test("openInExternalEditor stops the TUI around the editor and honors $VISUAL over $EDITOR", () => {
@@ -5450,18 +5919,52 @@ test("gentleShell binds the changes shortcut to the same handler as the command"
 	assert.equal(silent.shortcuts.has("alt+g"), false, "the changes shortcut must not register when disabled");
 });
 
-test("Changes never polls Git in the background; external edits appear at turn end", async () => {
- const {pi,handlers,git}=fakePi([{numstat:"4\t2\texternal.ts\n",porcelain:" M external.ts\0"}]);
- gentleShell(pi,{GENTLE_PI_SHELL_CHANGES_WATCH_MS:"5"});
- const {ctx,ui}=fakeContext();
- await fire(handlers,"session_start",ctx);
- await new Promise(resolve=>setTimeout(resolve,30));
- assert.equal(git.length,0);
- assert.equal(ui.widgets.has("gentle-shell-changes"),false);
- await fire(handlers,"agent_end",ctx);
- await changesSettled();
- assert.match(renderFooter(ui),/±1/);
- await fire(handlers,"session_shutdown",ctx);
+test("the legacy watch setting does not poll after the idle load; external edits still appear at turn end", async () => {
+	const { pi, handlers, git } = fakePi([{ numstat: "", porcelain: "" }, { numstat: "4\t2\texternal.ts\n", porcelain: " M external.ts\0" }]);
+	let tick: (() => void) | undefined;
+	gentleShell(pi, { GENTLE_PI_SHELL_CHANGES_WATCH_MS: "5" }, {
+		scheduleChangesIdle: (callback) => {
+			tick = () => { tick = undefined; callback(); };
+			return { cancel: () => { tick = undefined; }, unref() {} };
+		},
+	});
+	const { ctx, ui } = fakeContext();
+	await fire(handlers, "session_start", ctx);
+	assert.doesNotMatch(renderFooter(ui), /±/);
+	assert.ok(tick);
+	tick();
+	await changesSettled();
+	assert.equal(ui.widgets.has("gentle-shell-changes"), false);
+	assert.equal(tick, undefined);
+	const afterIdle = git.length;
+	await new Promise(resolve => setTimeout(resolve, 30));
+	assert.equal(git.length, afterIdle);
+	await fire(handlers, "agent_end", ctx);
+	await changesSettled();
+	assert.match(renderFooter(ui), /±1/);
+	await fire(handlers, "session_shutdown", ctx);
+});
+
+test("opening Changes does not wait for the quiet timer and its inventory covers the idle load", async () => {
+	const { pi, handlers, commands, git } = fakePi([{ numstat: "4\t2\texternal.ts\n", porcelain: " M external.ts\0" }]);
+	let cancelled = false;
+	gentleShell(pi, {}, { scheduleChangesIdle: () => ({ cancel: () => { cancelled = true; }, unref() {} }) });
+	const { ctx, ui, overlayReady } = fakeContext();
+	await fire(handlers, "session_start", ctx);
+	renderFooter(ui);
+	assert.equal(git.length, 0);
+	const opened = commands.get("gentle:changes")!.handler("", ctx);
+	await overlayReady;
+	try {
+		ui.overlayView!.handleInput("\r");
+		assert.match(ui.overlayView!.render(140).join("\n"), /external\.ts/);
+		assert.equal(git.filter((args) => args.includes("status")).length, 1);
+		assert.equal(cancelled, true);
+	} finally {
+		ui.closeOverlay?.();
+		await opened;
+		await fire(handlers, "session_shutdown", ctx);
+	}
 });
 
 const JWT = `h.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-1" } })).toString("base64url")}.s`;
@@ -5540,14 +6043,15 @@ test("gentleShell fetches NaN quota on session start and shows it in the bar", a
 	const { fetchFn, calls } = fakeFetch(NAN_QUOTA_PAYLOAD);
 	gentleShell(pi, { GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fetchFn, now: () => 1_788_600_000_000 });
 	const { ctx, ui } = fakeContext({ token: "sk-nan-secret" });
-	(ctx as unknown as { model: { provider: string } }).model.provider = "nan";
+	Object.assign((ctx as unknown as { model: object }).model, { provider: "nan", id: "glm5.3" });
 	await fire(handlers, "session_start", ctx);
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	assert.equal(calls.length, 1);
 	assert.equal(calls[0].url, "https://cloud-api.nan.builders/api/usage/quota");
-	// The fixture's session model holds no NaN allowance of its own, so the
-	// account names the meter: a NaN payload of one model is still per-model data.
-	assert.match(renderFooter(ui), /\$0\.000 sub ⟡ nan total ▰+▱+ 27%/);
+	// The session model's own quota names the meter; NaN never shows an account
+	// total, which would read as a credit balance it is not.
+	assert.match(renderFooter(ui), /\$0\.000 sub ⟡ glm5\.3 ▰+▱+ 27%/);
+	assert.doesNotMatch(renderFooter(ui), /nan total/);
 
 	await fire(handlers, "agent_end", ctx);
 	await new Promise((resolve) => setTimeout(resolve, 0));
@@ -5566,17 +6070,17 @@ test("a failed NaN refresh keeps the last valid snapshot", async () => {
 	let now = 1_788_600_000_000;
 	gentleShell(pi, { GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fetchFn, now: () => now });
 	const { ctx, ui } = fakeContext({ token: "sk-nan-secret" });
-	(ctx as unknown as { model: { provider: string } }).model.provider = "nan";
+	Object.assign((ctx as unknown as { model: object }).model, { provider: "nan", id: "glm5.3" });
 	await fire(handlers, "session_start", ctx);
 	await new Promise((resolve) => setTimeout(resolve, 0));
-	assert.match(renderFooter(ui), /nan total ▰+▱+/);
+	assert.match(renderFooter(ui), /glm5\.3 ▰+▱+/);
 
 	fail = true;
 	now += 6 * 60_000;
 	await fire(handlers, "agent_end", ctx);
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	assert.equal(calls.length, 2, "the refresh window elapsed, so the retry was attempted");
-	assert.match(renderFooter(ui), /nan total ▰+▱+/, "a failed refresh cannot erase the last valid snapshot");
+	assert.match(renderFooter(ui), /glm5\.3 ▰+▱+/, "a failed refresh cannot erase the last valid snapshot");
 });
 
 test("gentleShell fetches Codex usage on session start and shows it in the bar", async () => {
@@ -5771,10 +6275,10 @@ test("a registered source resolving usage for another provider is rejected witho
 	const { fetchFn } = fakeFetch(NAN_QUOTA_PAYLOAD);
 	gentleShell(pi, { GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fetchFn, now: () => 1_788_600_000_000 });
 	const { ctx, ui } = fakeContext({ token: "sk-nan-secret" });
-	(ctx as unknown as { model: { provider: string } }).model.provider = "nan";
+	Object.assign((ctx as unknown as { model: object }).model, { provider: "nan", id: "glm5.3" });
 	await fire(handlers, "session_start", ctx);
 	await new Promise((resolve) => setTimeout(resolve, 0));
-	assert.match(renderFooter(ui), /nan total ▰+▱+/, "the real nan snapshot recorded first");
+	assert.match(renderFooter(ui), /glm5\.3 ▰+▱+/, "the real nan snapshot recorded first");
 
 	(ctx as unknown as { model: { provider: string } }).model.provider = "acme-cloud";
 	pi.events.emit(USAGE_SOURCE_EVENT, {
@@ -5786,7 +6290,7 @@ test("a registered source resolving usage for another provider is rejected witho
 	assert.doesNotMatch(renderFooter(ui), /acme-cloud/, "a resolution naming another provider must not surface as the active one");
 
 	(ctx as unknown as { model: { provider: string } }).model.provider = "nan";
-	assert.match(renderFooter(ui), /nan total ▰+▱+/, "the real nan snapshot must survive a mismatched acme-cloud resolution untouched");
+	assert.match(renderFooter(ui), /glm5\.3 ▰+▱+/, "the real nan snapshot must survive a mismatched acme-cloud resolution untouched");
 });
 
 test("gentleShell leaves a generic failure note when a registered source resolves a malformed usage", async () => {
@@ -6649,6 +7153,30 @@ test("an open session keeps its frozen profile in the status and Usage scope whe
 	}
 });
 
+// gentle-shell#1064 A4: the display half of S5. A later process resumes the
+// recorded session with no in-memory freeze; the only thing carried over is the
+// startup record (origin global, as openAt leaves it). The header must show the
+// recorded profile, not the live default that changed after the start.
+test("a resumed session shows its startup record's profile in the status header", (t) => {
+	const home = mkdtempSync(join(tmpdir(), "shell-resumed-"));
+	t.after(() => rmSync(home, { recursive: true, force: true }));
+	writeProfilesStore(home, { team: {}, later: {} }, "team");
+	resetSessionProfileBindingsForTesting();
+	t.after(() => {
+		resetSessionProfileBindingsForTesting();
+	});
+	// What a resume leaves in the later process: the record's binding with its
+	// startup origin, and nothing frozen in memory.
+	bindSessionProfile("shell-resumed", "team", {}, { origin: "global" });
+	const reader = createActiveProfileReader({ GENTLE_PI_CONFIG_HOME: home });
+	reader.bind(home, () => ({ root: home, commonDir: home }), "shell-resumed");
+	assert.equal(reader(), "team", "the header shows the recorded profile under its global spelling");
+	// The shared default moves after the session started; the label does not.
+	writeProfilesStore(home, { team: {}, later: {} }, "later");
+	assert.equal(reader.refresh(), false, "the resumed label does not move with the live default");
+	assert.equal(reader(), "team");
+});
+
 test("active profile reader: a bound session shows its frozen profile, and follow shows the live default", (t) => {
 	const root = mkdtempSync(join(tmpdir(), "shell-profile-frozen-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -7064,6 +7592,179 @@ test("pasted image chips warn instead of sending images a text-only model reject
 	assert.ok(ui.notices.some((notice) => /1 pasted image was not sent: the current model does not accept images/.test(notice)));
 });
 
+async function mobilePlacementFixture(t: TestContext, headerPlacement: "top" | "split" | "below-input", statusPlacement: "auto" | "bottom" | "hidden", columns: number, density: "comfortable" | "compact" | "minimal" = "compact") {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, headerPlacement, statusPlacement, density }, { gentlePiConfigHome: home });
+	const { pi, handlers, commands } = fakePi();
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { activeProfile: () => undefined });
+	const { ctx, ui, overlayReady } = fakeContext();
+	(ctx.model as unknown as { provider: string }).provider = "test";
+	await fire(handlers, "session_start", ctx);
+	const node = Symbol.for("@earendil-works/pi-tui/layout-node");
+	const root = { render: () => ["conversation"], invalidate() {}, [node]: () => ({ type: "vstack", entries: [] }) };
+	const tui = { mode: "fullscreen", terminal: { rows: 32, columns }, layoutRoot: root, requestRender() {} };
+	const statuses = new Map([["gentle:mode", "Permissions: SUPER-YOLO"], ["gentle:yolo", SUPER_YOLO_STATUS_TEXT]]);
+	const footer = (ui.footerFactory as (tui: unknown, theme: ShellBarTheme, data: unknown) => { render(width: number): string[]; dispose(): void })(tui, plainTheme, {
+		getGitBranch: () => "main", getExtensionStatuses: () => statuses, getAvailableProviderCount: () => 1, onBranchChange: () => () => {},
+	});
+	const editor = (ui.editorFactory as (tui: unknown, theme: unknown, keybindings: unknown) => GentlePromptEditor)(tui, editorTheme, fakeKeybindings);
+	t.after(async () => { editor.dispose(); footer.dispose(); await fire(handlers, "session_shutdown", ctx); });
+	root[node]();
+	const state = sidebarState(tui as unknown as TUI);
+	const widget = (ui.widgets.get("gentle-shell-below-input-header") as () => SidebarRail)();
+	const banner = (yoloBannerContent("tui", SUPER_YOLO_STATUS_TEXT) as (tui: TUI) => { render(width: number): readonly string[] })(tui as unknown as TUI);
+	const layoutRows = () => {
+		const layout = root[node]() as unknown as { entries?: Array<{ component: { render(width: number): string[] } }> };
+		return (layout.entries ?? []).map(({ component }) => component.render(columns).map(stripAnsi).join("\n"));
+	};
+	return { tui, ui, ctx, commands, overlayReady, footer, editor, state, widget, banner, layoutRows };
+}
+
+async function checkMobilePanel(f: Awaited<ReturnType<typeof mobilePlacementFixture>>, width: number) {
+	const rows = f.editor.render(width).map(stripAnsi);
+	assert.match(rows[0]!, /^─ ✿ waiting for input/, "mobile uses the titled-rule editor");
+	assert.match(rows[1]!, /^› /, "the input keeps its modern prompt");
+	const x = rows[0]!.indexOf("[ Panel ]");
+	assert.ok(x >= 0, "the Panel control is visible without live work");
+	const click = () => f.editor.handleMouse({ type: "click", button: "left", x, y: 0, screenX: x, screenY: 0, width, height: rows.length, shift: false, alt: false, ctrl: false });
+	const before = f.ui.customOptions!.length;
+	assert.equal(click()?.handled, true);
+	assert.match(stripAnsi(f.ui.overlayView!.render(width)[0]!), /^ ✿ Panel/, "the control opens the existing sheet");
+	f.ui.overlayView!.handleInput("\x1b");
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(click()?.handled, true);
+	assert.equal(f.ui.customOptions!.length, before + 2, "after closing, Panel opens a fresh sheet");
+	f.ui.overlayView!.handleInput("\x1b");
+	await new Promise((resolve) => setImmediate(resolve));
+}
+
+function checkMobileBar(f: Awaited<ReturnType<typeof mobilePlacementFixture>>, rows: readonly string[], width: number) {
+	const text = rows.map(stripAnsi).join("\n");
+	assert.match(text, /main/);
+	assert.match(text, /💥 SUPER-YOLO/);
+	assert.match(text, /ctx/);
+	assert.match(text, /\$0\.000 sub/);
+	assert.deepEqual(f.banner.render(width), [], "the bar, not a duplicate YOLO banner, owns the permission indicator");
+	assert.ok(rows.every((row) => visibleWidth(row) <= width));
+	return text;
+}
+
+function checkMobileUsageClick(f: Awaited<ReturnType<typeof mobilePlacementFixture>>, part: SidebarRail, width: number) {
+	const rows = part.render(width).map(stripAnsi);
+	const y = rows.findIndex((row) => row.includes("usage"));
+	assert.ok(y >= 0, "usage remains visible at this width");
+	const x = visibleWidth(rows[y]!.slice(0, rows[y]!.indexOf("usage")));
+	const click = (cx: number, cy: number): TuiMouseEvent => ({ type: "click", button: "left", x: cx, y: cy, screenX: cx, screenY: cy, width, height: rows.length, shift: false, alt: false, ctrl: false });
+	assert.equal(part.handleMouse?.(click(width - 1, y)), undefined, "the trailing edge is not a usage target");
+	assert.equal(part.handleMouse?.(click(x, y + 1)), undefined, "another row is not a usage target");
+	const before = f.ui.customOptions!.length;
+	assert.equal(part.handleMouse?.(click(x, y))?.handled, true, "the rendered usage segment opens Usage");
+	assert.equal(f.ui.customOptions!.length, before + 1);
+	f.ui.closeOverlay?.();
+}
+
+test("mobile top is one upper status bar while split retains title and lower status", async (t) => {
+	for (const width of [80, 120]) for (const status of ["auto", "bottom", "hidden"] as const) {
+		const density = status === "auto" ? "comfortable" : status === "hidden" ? "minimal" : "compact";
+		const top = await mobilePlacementFixture(t, "top", status, width, density);
+		const topRows = top.state.parts.get("header")!.render(width);
+		const topText = checkMobileBar(top, topRows, width);
+		assert.equal(topRows.length, density === "comfortable" ? 3 : 1, "density controls only the bar's margins");
+		assert.match(topText, /gpt-5\.5 · medium/, "the single bar owns the model when it fits");
+		if (width === 120) assert.match(topText, /✿ repo/, "the single bar keeps project identity when it fits");
+		assert.deepEqual(top.state.parts.get("statusbar")!.render(width), [], "top has no lower status bar");
+		assert.match(top.layoutRows()[0]!, /SUPER-YOLO/, "the mounted top bar is above the conversation");
+		assert.equal(top.layoutRows().length, 2, "the mounted layout has no lower bar");
+		assert.deepEqual(top.widget.render(width), []);
+		assert.deepEqual(top.footer.render(width), []);
+		if (width === 120) checkMobileUsageClick(top, top.state.parts.get("header")!, width);
+		await checkMobilePanel(top, width);
+		const split = await mobilePlacementFixture(t, "split", status, width, density);
+		const title = split.state.parts.get("header")!.render(width).map(stripAnsi).join("\n");
+		assert.match(title, /✿ repo/);
+		assert.match(title, /gpt-5\.5 · medium/);
+		const lower = checkMobileBar(split, split.state.parts.get("statusbar")!.render(width), width);
+		assert.doesNotMatch(lower, /gpt-5\.5|✿ repo/, "split never repeats title identity or model");
+		assert.match(split.layoutRows()[0]!, /✿ repo/);
+		assert.match(split.layoutRows().at(-1)!, /SUPER-YOLO/, "split mounts status below the conversation");
+		assert.deepEqual(split.widget.render(width), []);
+		assert.deepEqual(split.footer.render(width), []);
+		await checkMobilePanel(split, width);
+	}
+});
+
+test("mobile below-input keeps the modern Panel editor and one lower status bar", async (t) => {
+	for (const width of [80, 120]) for (const status of ["auto", "bottom", "hidden"] as const) {
+		const density = status === "auto" ? "comfortable" : status === "hidden" ? "minimal" : "compact";
+		const f = await mobilePlacementFixture(t, "below-input", status, width, density);
+		await checkMobilePanel(f, width);
+		const lower = [...f.state.parts.get("statusbar")!.render(width), ...f.widget.render(width), ...f.footer.render(width)];
+		const text = checkMobileBar(f, lower, width);
+		assert.equal(lower.length, density === "comfortable" ? 3 : 1, "density controls only the bar's margins");
+		assert.equal((text.match(/SUPER-YOLO/g) ?? []).length, 1, "exactly one lower bar paints the permission mode");
+		assert.match(text, /gpt-5\.5 · medium/);
+		if (width === 120) {
+			assert.match(text, /✿ repo/);
+			checkMobileUsageClick(f, f.state.parts.get("statusbar")!, width);
+		}
+		assert.match(f.layoutRows().at(-1)!, /SUPER-YOLO/, "below-input mounts its bar below the editor dock");
+		assert.equal(f.layoutRows().length, 2, "below-input does not mount a top header");
+	}
+});
+
+test("mobile placement changes move one bar live without losing Panel or duplicating permission", async (t) => {
+	const f = await mobilePlacementFixture(t, "top", "auto", 120);
+	const pending = f.commands.get("gentle:customize")!.handler("", f.ctx);
+	await f.overlayReady;
+	try {
+		for (const placement of ["split", "below-input", "top"] as const) {
+			await customizeAction(f.ui, `Header placement: ${placement}`);
+			const mounted = f.layoutRows();
+			assert.equal(mounted.length, placement === "split" ? 3 : 2);
+			assert.match(placement === "top" ? mounted[0]! : mounted.at(-1)!, /SUPER-YOLO/);
+			assert.equal((mounted.join("\n").match(/SUPER-YOLO/g) ?? []).length, 1);
+			assert.deepEqual(f.widget.render(120), []);
+			assert.deepEqual(f.footer.render(120), []);
+			assert.deepEqual(f.banner.render(120), []);
+			assert.match(stripAnsi(f.editor.render(120)[0]!), /\[ Panel \]/);
+		}
+	} finally {
+		f.ui.overlayView!.handleInput("\x1b");
+		await pending;
+	}
+});
+
+test("mobile below-input retains Changes when the chrome bar owns the footer", async (t) => {
+	const previous = cardStyle();
+	t.after(() => setCardStyle(previous));
+	const home = scopedDoubleEscCancelConfigHome(t);
+	writeCardStyle(CARD_STYLE.FLOAT, { gentlePiConfigHome: home });
+	writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, headerPlacement: "below-input", surface: "tinted" }, { gentlePiConfigHome: home });
+	const { pi, handlers } = fakePi([{ numstat: "2\t0\tlib/live.ts\n", porcelain: " M lib/live.ts\0" }]);
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { activeProfile: () => undefined });
+	const { ctx, ui } = fakeContext();
+	(ctx.model as unknown as { provider: string }).provider = "test";
+	await fire(handlers, "session_start", ctx);
+	const node = Symbol.for("@earendil-works/pi-tui/layout-node");
+	const root = { render: () => [], invalidate() {}, [node]: () => ({ type: "vstack", entries: [] }) };
+	const tui = { mode: "fullscreen", terminal: { rows: 32, columns: 120 }, layoutRoot: root, requestRender() {} };
+	const theme = { ...plainTheme, bg: (_role: string, text: string) => `\x1b[48;5;22m${text}\x1b[49m`, getBgAnsi: () => "\x1b[48;5;22m" };
+	const footer = (ui.footerFactory as (tui: unknown, theme: ShellBarTheme, data: unknown) => SidebarRail & { dispose(): void })(tui, theme, {
+		getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {},
+	});
+	t.after(async () => { footer.dispose(); await fire(handlers, "session_shutdown", ctx); });
+	root[node]();
+	await fire(handlers, "agent_end", ctx);
+	await changesSettled();
+	const changes = (ui.widgets.get("gentle-shell-changes") as (tui: unknown, theme: ShellBarTheme) => SidebarRail)(tui, theme);
+	const widget = (ui.widgets.get("gentle-shell-below-input-header") as () => SidebarRail)();
+	const status = sidebarState(tui as unknown as TUI).parts.get("statusbar")!;
+	const visible = [...changes.render(120), ...footer.render(120), ...widget.render(120), ...status.render(120)].map(stripAnsi).join("\n");
+	assert.match(visible, /1 file · \+2 −0/, "the uncommitted Changes remain visible");
+	assert.equal((visible.match(/1 file/g) ?? []).length, 1, "Changes have only one owner");
+	assert.match(visible, /ctx.*\$0\.000 sub/, "the lower chrome still carries the counters");
+});
+
 test("the installed editor draws the panel frame in the wide and mobile IDE chrome and the frame in regular mode", () => {
 	const previous = cardStyle();
 	const { pi, handlers } = fakePi();
@@ -7136,8 +7837,8 @@ test("mobile folds live work into one row above the editor that opens /gentle:pa
 		(ui.overlayView as unknown as { handleInput(data: string): void }).handleInput("\x1b");
 		editor.dispose();
 		const header = state.parts.get("header")!;
-		assert.match(stripAnsi(header.render(56).join("\n")), /^ ✿ repo .*· /, "the mobile title row carries the model");
-		assert.match(stripAnsi(state.parts.get("statusbar")!.render(56).join("\n")), /^ main/, "the mobile status bar leads with the branch");
+		assert.match(stripAnsi(header.render(56).join("\n")), /main.*ctx/, "the mobile top bar carries the branch and counters");
+		assert.deepEqual(state.parts.get("statusbar")!.render(56), [], "top has no separate lower bar");
 		void commands.get("gentle:panel")!.handler("", ctx);
 		await new Promise((resolve) => setImmediate(resolve));
 		const sheet = openPanelLines(ui);
@@ -7185,7 +7886,7 @@ test("a tap on a mobile work row led by an agent opens /gentle:agents instead of
 	}
 });
 
-test("customize presets set density and visibility together, mark the current one, and keep the placements", async (t) => {
+test("customize presets set the visibility, mark the current one, and keep the placements and the density", async (t) => {
 	const home = scopedDoubleEscCancelConfigHome(t);
 	const { pi, commands } = fakePi();
 	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home });
@@ -7196,21 +7897,25 @@ test("customize presets set density and visibility together, mark the current on
 	assert.match(ui.overlayView!.render(90).join("\n"), /Preset\s+○ Light\s+● Neutral\s+○ Power user/, "the default density and visibility are the Neutral preset");
 	await customizeAction(ui, "Preset: Light");
 	const light = resolveVisualSettings({ gentlePiConfigHome: home }).settings;
-	assert.equal(light.density, "minimal");
+	assert.equal(light.density, "comfortable", "a preset never changes the density");
 	assert.equal(light.visibility.todo, false);
 	assert.equal(light.visibility.changes, false);
 	assert.equal(light.headerPlacement, "below-input", "the preset keeps the chosen header placement");
 	assert.equal(light.statusPlacement, "bottom", "Light is the minimal edition without the rail");
 	assert.match(ui.overlayView!.render(90).join("\n"), /Preset\s+● Light/);
 	await customizeAction(ui, "Preset: Power user");
-	assert.equal(resolveVisualSettings({ gentlePiConfigHome: home }).settings.density, "comfortable", "Power user keeps Neutral's spacing");
+	assert.equal(resolveVisualSettings({ gentlePiConfigHome: home }).settings.density, "comfortable", "Power user keeps the density");
 	assert.equal(resolveVisualSettings({ gentlePiConfigHome: home }).settings.visibility.stats, true, "and adds Stats");
 	assert.match(ui.overlayView!.render(90).join("\n"), /Preset\s+○ Light\s+○ Neutral\s+● Power user/);
 	await customizeAction(ui, "Section stats: hidden");
 	assert.ok(findCustomizeRow(ui, "Preset: Neutral"));
 	assert.match(ui.overlayView!.render(90).join("\n"), /Preset\s+○ Light\s+● Neutral/, "Power user without Stats is Neutral again");
 	await customizeAction(ui, "Density: minimal");
-	assert.match(ui.overlayView!.render(90).join("\n"), /Preset\s+○ Light\s+○ Neutral\s+○ Power user/, "a hand-tuned mix matches no preset");
+	assert.match(ui.overlayView!.render(90).join("\n"), /Preset\s+○ Light\s+● Neutral/, "changing the density keeps the preset selected");
+	await customizeAction(ui, "Preset: Power user");
+	assert.equal(resolveVisualSettings({ gentlePiConfigHome: home }).settings.density, "minimal", "switching presets keeps the chosen density");
+	await customizeAction(ui, "Section todo: hidden");
+	assert.equal(visualPresetOf(resolveVisualSettings({ gentlePiConfigHome: home }).settings), undefined, "a hand-tuned visibility mix matches no preset");
 	ui.overlayView!.handleInput("\x1b");
 	await pending;
 });
@@ -7218,7 +7923,7 @@ test("customize presets set density and visibility together, mark the current on
 test("customize presets survive session switches and a fresh extension with the same config home", async (t) => {
 	const shared = { ...DEFAULT_VISUAL_SETTINGS, headerPlacement: "below-input" as const };
 	const cases = [
-		{ name: "Light", actions: ["Preset: Light"], settings: { ...shared, statusPlacement: "bottom" as const, density: DENSITY.MINIMAL, visibility: { ...shared.visibility, changes: false, todo: false } }, marker: /Preset\s+● Light\s+○ Neutral\s+○ Power user/ },
+		{ name: "Light", actions: ["Preset: Light"], settings: { ...shared, statusPlacement: "bottom" as const, visibility: { ...shared.visibility, changes: false, todo: false } }, marker: /Preset\s+● Light\s+○ Neutral\s+○ Power user/ },
 		{ name: "Neutral after Light", actions: ["Preset: Light", "Preset: Neutral"], settings: { ...shared, visibility: { ...shared.visibility } }, marker: /Preset\s+○ Light\s+● Neutral\s+○ Power user/ },
 		{ name: "Power user", actions: ["Preset: Power user"], settings: { ...shared, visibility: { ...shared.visibility, stats: true } }, marker: /Preset\s+○ Light\s+○ Neutral\s+● Power user/ },
 		{ name: "Power user by arrow with launcher config home", actions: ["Preset: Power user"], settings: { ...shared, visibility: { ...shared.visibility, stats: true } }, marker: /Preset\s+○ Light\s+○ Neutral\s+● Power user/, launcher: true, move: true },
@@ -7241,7 +7946,9 @@ test("customize presets survive session switches and a fresh extension with the 
 			assert.equal(resolved.malformed, false);
 			assert.equal(resolved.readError, false);
 			assert.deepEqual(resolved.settings, scenario.settings);
-			assert.deepEqual(JSON.parse(readFileSync(join(home, "visual-customization.json"), "utf8")), { schema: VISUAL_SCHEMA, ...scenario.settings });
+			// The default surface is not stored.
+			const { surface: _surface, ...stored } = scenario.settings;
+			assert.deepEqual(JSON.parse(readFileSync(join(home, "visual-customization.json"), "utf8")), { schema: VISUAL_SCHEMA, ...stored });
 		};
 		const checkRestored = async (shell: ReturnType<typeof fakePi>, current: ReturnType<typeof fakeContext>) => {
 			const { ctx, ui, overlayReady } = current;
@@ -7366,7 +8073,7 @@ test("a hidden Todos section stays hidden in the mobile work row and the panel s
 	}
 });
 
-test("Status at the bottom with the header on top draws the minimal IDE chrome on a wide terminal, without the rail", async () => {
+test("Status at the bottom keeps Agents and Todos as cards and the chrome bars on a wide terminal, and the minimal edition below the rail breakpoint", async () => {
 	const { pi, handlers } = fakePi();
 	const home = mkdtempSync(join(tmpdir(), "shell-light-"));
 	try {
@@ -7386,12 +8093,18 @@ test("Status at the bottom with the header on top draws the minimal IDE chrome o
 		});
 		const editor = (ui.editorFactory as (tui: unknown, theme: unknown, keybindings: unknown) => GentlePromptEditor)(tui, editorTheme, fakeKeybindings);
 		try {
-			assert.equal(state.compactWork?.(), true, "the minimal edition folds live work like a phone");
-			assert.deepEqual(footer.render(180), [], "the old compact bottom bar steps aside for the status bar");
-			assert.deepEqual(todo.render(180), [], "the Todos card folds into the work row");
-			assert.match(stripAnsi(state.parts.get("header")!.render(180).join("\n")), /^ ✿ repo /, "the title row draws");
-			assert.match(stripAnsi(state.parts.get("statusbar")!.render(180).join("\n")), /^ main /, "the status bar draws");
-			assert.match(stripAnsi(editor.render(180)[0]!), /▸ ◐ Run the suite/, "the work row sits right above the editor");
+			assert.notEqual(state.compactWork?.(), true, "a wide bottom Status does not fold live work behind [ Panel ]");
+			assert.deepEqual(todo.render(180), ["TODO CARD"], "the Todos card stays");
+			assert.match(stripAnsi(state.parts.get("header")!.render(180)[1]!), /^ ✿ repo  \S+ │ main .*ctx/, "the centered top bar includes project identity and live values");
+			assert.deepEqual(state.parts.get("statusbar")!.render(180), [], "no split status bar");
+			assert.deepEqual(footer.render(180), [], "no integration reports anything, so there is no bottom Status row");
+			assert.doesNotMatch(stripAnsi(editor.render(180)[0]!), /▸ ◐ Run the suite/, "no work row above the editor");
+			tui.terminal.columns = 120;
+			assert.equal(state.compactWork?.(), true, "below the rail breakpoint the minimal edition folds live work like a phone");
+			assert.deepEqual(todo.render(120), [], "the Todos card folds into the work row");
+			assert.match(stripAnsi(state.parts.get("header")!.render(120).join("\n")), /✿ repo .*main .*ctx/, "the single top bar carries identity and status");
+			assert.deepEqual(state.parts.get("statusbar")!.render(120), [], "top has no separate lower bar");
+			assert.match(stripAnsi(editor.render(120)[0]!), /▸ ◐ Run the suite/, "the work row sits right above the editor");
 		} finally {
 			editor.dispose();
 			todo.dispose();
@@ -7417,9 +8130,12 @@ test("an agent question keeps its row above the framed editor while the rail hid
 		host.mode = "fullscreen";
 		state.active = true;
 		state.ownsHost = () => true;
+		const attached = state.layoutAttached;
+		state.layoutAttached = () => true;
 		const rows = editor.render(80).map(stripAnsi);
 		assert.match(rows[0]!, /explore asked: Which file\?/, "the question sits right above the editor");
-		assert.match(rows[1]!, /^╭/, "the below-input header keeps the framed editor");
+		assert.match(rows[1]!, /^─ ✿ waiting for input/, "beside the rail the below-input bar comes with the titled-rule editor");
+		state.layoutAttached = attached;
 		state.active = false;
 		assert.doesNotMatch(editor.render(80).map(stripAnsi).join("\n"), /explore asked/, "without the rail the Agents card lists the question itself");
 	} finally {
@@ -7544,8 +8260,8 @@ test("alt+l cycles the visual presets Light → Neutral → Power user → Light
 	}
 	assert.deepEqual(seen, [VISUAL_PRESET.POWER_USER, VISUAL_PRESET.LIGHT, VISUAL_PRESET.NEUTRAL]);
 	assert.match(ui.notices.at(-1) ?? "", /Preset: Neutral/);
-	// A hand-tuned mix starts the cycle from Neutral.
-	writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, density: DENSITY.MINIMAL }, { gentlePiConfigHome: home });
+	// A hand-tuned visibility mix starts the cycle from Neutral; the density never decides the preset.
+	writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, visibility: { ...DEFAULT_VISUAL_SETTINGS.visibility, rdd: false } }, { gentlePiConfigHome: home });
 	await shortcut.handler(ctx);
 	assert.equal(preset(), VISUAL_PRESET.NEUTRAL);
 
@@ -7626,4 +8342,293 @@ test("Customize groups every setting like Layout while navigation keeps stores u
  await new Promise<void>(resolve => setImmediate(resolve));
  assert.equal(snapshot(), before, "browsing an off/on option cannot write a preference");
  ui.overlayView!.handleInput("\x1b"); await pending;
+});
+
+test("#2890: a wide top header shows the whole header row above the conversation and keeps the YOLO banner", async (t) => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, headerPlacement: "top" }, { gentlePiConfigHome: home });
+	const { pi, handlers } = fakePi();
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home }, { activeProfile: () => "team" });
+	const { ctx, ui } = fakeContext();
+	await fire(handlers, "session_start", ctx);
+	const node = Symbol.for("@earendil-works/pi-tui/layout-node");
+	const root = { render: () => ["transcript"], invalidate() {}, [node]: () => ({ type: "vstack", entries: [] }) };
+	const tui = { mode: "fullscreen", terminal: { rows: 40, columns: 160 }, layoutRoot: root, requestRender() {} };
+	const factory = ui.footerFactory as (tui: unknown, theme: ShellBarTheme, data: unknown) => { render(width: number): string[]; dispose(): void };
+	const footer = factory(tui, plainTheme as unknown as ShellBarTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+	t.after(() => footer.dispose());
+	type Node = { type: string; entries: { component: { render(width: number): string[]; [key: symbol]: () => Node } }[] };
+	const layout = root[node]() as unknown as Node;
+	assert.equal(layout.type, "vstack", "the top bar spans both conversation and rail");
+	const columns = layout.entries[1]!.component[node]();
+	assert.equal(columns.type, "hstack", "both columns start below the complete header");
+	const header = stripAnsi(layout.entries[0]!.component.render(160).join("\n"));
+	assert.match(header, /✿ repo  \S+ │ main/, "the full-width top bar includes project identity");
+	assert.match(header, /ctx/, "context sits in the top header");
+	assert.match(header, /\$/, "cost sits in the top header");
+	assert.equal(sidebarState(tui as unknown as TUI).statusBarShowsMode?.(), true, "the bar shows the permission mode with its icon, so the banner steps aside");
+	const status = stripAnsi(sidebarState(tui as unknown as TUI).parts.get("footer")!.render(48).join("\n"));
+	assert.doesNotMatch(status, /▾ SESSION/, "the bar replaces the session block; the rail keeps its sections");
+});
+
+test("customize Layout → Surface switches the chrome between tinted and transparent live and persists it", async (t) => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	const previous = chromeSurface();
+	t.after(() => setChromeSurface(previous));
+	const { pi, commands } = fakePi();
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home });
+	const { ctx, ui, overlayReady } = fakeContext();
+	const pending = commands.get("gentle:customize")!.handler("", ctx);
+	await overlayReady;
+	await customizeAction(ui, "Surface: transparent");
+	assert.equal(resolveVisualSettings({ gentlePiConfigHome: home }).settings.surface, "transparent");
+	assert.equal(chromeSurface(), "transparent", "the live chrome follows the choice");
+	assert.match(ui.overlayView!.render(90).join("\n"), /Surface\s+○ tinted\s+● transparent/);
+	assert.match(ui.overlayView!.render(90).join("\n"), /Preset\s+○ Light\s+● Neutral/, "the surface is not part of a preset");
+	await customizeAction(ui, "Surface: tinted");
+	assert.equal(chromeSurface(), "tinted");
+	ui.overlayView!.handleInput("\x1b");
+	await pending;
+});
+
+test("a wide top header is the split title row's panel row with the whole header row, and the float footer adds its exterior row only when the float prompt ends the dock", async (t) => {
+	const previous = cardStyle();
+	t.after(() => setCardStyle(previous));
+	const cases = [
+		{ header: "top", status: "auto", exterior: false },
+		{ header: "split", status: "auto", exterior: false },
+		{ header: "below-input", status: "auto", exterior: false },
+		// Every bar placement draws the titled-rule editor, whose own bottom row is the margin.
+		{ header: "top", status: "hidden", exterior: false },
+		{ header: "below-input", status: "hidden", exterior: false },
+		{ header: "split", status: "hidden", exterior: false },
+	] as const;
+	for (const { header, status, exterior } of cases) {
+		const home = scopedDoubleEscCancelConfigHome(t);
+		writeCardStyle(CARD_STYLE.FLOAT, { gentlePiConfigHome: home });
+		writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, headerPlacement: header, statusPlacement: status, surface: "tinted" }, { gentlePiConfigHome: home });
+		const { pi, handlers } = fakePi();
+		gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home }, { activeProfile: () => "team" });
+		const { ctx, ui } = fakeContext();
+		await fire(handlers, "session_start", ctx);
+		const painted = { ...plainTheme, bg: (role: string, text: string) => `\x1b[48;5;${role === "customMessageBg" ? 171 : 120}m${text}\x1b[49m` };
+		(ctx.ui as unknown as MutablePromptThemeHost).theme = painted as unknown as typeof ctx.ui.theme;
+		const node = Symbol.for("@earendil-works/pi-tui/layout-node");
+		const root = { render: () => ["transcript"], invalidate() {}, [node]: () => ({ type: "vstack", entries: [] }) };
+		const tui = { mode: "fullscreen", terminal: { rows: 40, columns: 160 }, layoutRoot: root, requestRender() {} };
+		const factory = ui.footerFactory as (tui: unknown, theme: ShellBarTheme, data: unknown) => { render(width: number): string[]; dispose(): void };
+		const footer = factory(tui, painted as unknown as ShellBarTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+		t.after(() => footer.dispose());
+		root[node]();
+		const state = sidebarState(tui as unknown as TUI);
+		if (status === "auto") {
+			assert.equal(state.statusBarShowsMode?.(), true, `${header}: a chrome bar shows the permission mode, so the YOLO banner steps aside`);
+		}
+		if (header === "top" && status === "auto") {
+			const rows = state.parts.get("header")!.render(160);
+			assert.equal(rows.length, 3, "the status bar row centered between two margin rows");
+			for (const row of rows) assert.match(row, /\x1b\[48;5;171m/, "the rail's panel surface, not the float card");
+			assert.match(stripAnsi(rows[1]!), /^ ✿ repo  \S+ │ main .*ctx .*usage/, "the full-width top bar includes identity and live values");
+		}
+		if (header === "split") {
+			const title = state.parts.get("header")!.render(160);
+			assert.equal(title.length, 3, "the title row centered between two margin rows");
+			const bar = state.parts.get("statusbar")!.render(160);
+			assert.equal(bar.length, 3, "the status bar centered between two margin rows");
+			assert.match(stripAnsi(bar[1]!), /^ main .*ctx/);
+		}
+		if (status === "hidden") {
+			assert.equal(state.statusBarShowsMode?.(), true, `${header}/hidden: the bar shows the permission mode`);
+			if (header === "below-input") {
+				const rows = (ui.widgets.get("gentle-shell-below-input-header") as () => { render(width: number): string[] })().render(160);
+				assert.equal(rows.length, 3, "hidden below-input: the status bar row centered between two margin rows");
+				assert.match(stripAnsi(rows[1]!), /^ ✿ repo  \S+ │ main .*ctx .*usage/);
+			} else if (header === "top") {
+				const rows = state.parts.get("header")!.render(160);
+				assert.equal(rows.length, 3, "hidden top: the status bar row centered between two margin rows");
+				assert.match(stripAnsi(rows[1]!), /^ ✿ repo  \S+ │ main .*ctx .*usage/, "hidden top: identity and live values share the bar");
+			} else {
+				assert.equal(state.parts.get("header")!.render(160).length, 3, "hidden split: the title row centered between two margin rows");
+				const bar = state.parts.get("statusbar")!.render(160);
+				assert.equal(bar.length, 3, "hidden split: the status bar centered between two margin rows");
+				assert.match(stripAnsi(bar[1]!), /^ main .*ctx .*usage/);
+			}
+		}
+		if (header === "below-input" && status === "auto") {
+			const widget = (ui.widgets.get("gentle-shell-below-input-header") as () => { render(width: number): string[] })();
+			assert.deepEqual(widget.render(110), [], "beside the rail the widget under the input steps aside");
+			const rows = state.parts.get("statusbar")!.render(160);
+			assert.equal(rows.length, 3, "the full-width bottom row: the status bar row centered between two margin rows");
+			assert.match(stripAnsi(rows[1]!), /^ ✿ repo  \S+ │ main .*ctx .*usage/);
+		}
+		assert.deepEqual(footer.render(160), exterior ? [""] : [], `${header}/${status}: ${exterior ? "the float prompt ends the dock" : "no extra row under the input"}`);
+	}
+});
+
+test("Status bottom at a wide width keeps the bar design, shows Agents and Todos as cards and [ Panel ], and shows no integrations", async (t) => {
+	for (const header of ["top", "below-input", "split"] as const) {
+		const home = scopedDoubleEscCancelConfigHome(t);
+		writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, headerPlacement: header, statusPlacement: "bottom" }, { gentlePiConfigHome: home });
+		const { pi, handlers } = fakePi();
+		gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home }, { activeProfile: () => "team" });
+		const { ctx, ui } = fakeContext();
+		await fire(handlers, "session_start", ctx);
+		const painted = { ...plainTheme, bg: (role: string, text: string) => `\x1b[48;5;${role === "customMessageBg" ? 171 : 120}m${text}\x1b[49m` };
+		(ctx.ui as unknown as MutablePromptThemeHost).theme = painted as unknown as typeof ctx.ui.theme;
+		const node = Symbol.for("@earendil-works/pi-tui/layout-node");
+		const root = { render: () => ["transcript"], invalidate() {}, [node]: () => ({ type: "vstack", entries: [] }) };
+		const tui = { mode: "fullscreen", terminal: { rows: 40, columns: 160 }, layoutRoot: root, requestRender() {} };
+		const statuses = new Map([["gentle-pi", "🧠 gentle-pi · ready"]]);
+		const factory = ui.footerFactory as (tui: unknown, theme: ShellBarTheme, data: unknown) => { render(width: number): string[]; dispose(): void };
+		const footer = factory(tui, painted as unknown as ShellBarTheme, { getGitBranch: () => "main", getExtensionStatuses: () => statuses, getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+		t.after(() => footer.dispose());
+		root[node]();
+		const state = sidebarState(tui as unknown as TUI);
+		const editor = (ui.editorFactory as (tui: unknown, theme: unknown, keybindings: unknown) => GentlePromptEditor)(tui, editorTheme, fakeKeybindings);
+		t.after(() => editor.dispose());
+		assert.match(stripAnsi(editor.render(160)[0]!), /^─ ✿ waiting for input/, `${header}: the titled-rule editor, not the float prompt`);
+		assert.match(stripAnsi(editor.render(160)[0]!), /\[ Panel \]/, `${header}: without the rail, [ Panel ] opens the Status sections`);
+		assert.match(stripAnsi(editor.render(160)[1]!), /^› /);
+		assert.notEqual(state.compactWork?.(), true, `${header}: no minimal-edition fold; Agents and Todos keep their cards`);
+		assert.equal(state.statusBarShowsMode?.(), true, `${header}: a chrome bar shows the permission mode`);
+		const statusRow = (rows: string[]) => rows.map(stripAnsi).find((row) => row.includes("gentle-pi · ready"));
+		if (header === "split") assert.match(state.parts.get("statusbar")!.render(160).map(stripAnsi).join("\n"), /ctx .*usage/, "split: the status bar");
+		if (header === "top") assert.match(stripAnsi(state.parts.get("header")!.render(160)[1]!), /^ ✿ repo  \S+ │ main .*ctx .*usage/, "top: the chrome bar includes project identity");
+		assert.equal(statusRow([...footer.render(160), ...state.parts.get("statusbar")!.render(160)]), undefined, `${header}: no integrations row`);
+		assert.deepEqual(footer.render(160), [], `${header}: the previous compact bottom bar steps aside and nothing replaces it`);
+	}
+});
+
+test("beside the rail no header placement repeats the raw permission-mode statuses in Integrations", async (t) => {
+	for (const header of ["top", "below-input", "split"] as const) {
+		const home = scopedDoubleEscCancelConfigHome(t);
+		writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, headerPlacement: header }, { gentlePiConfigHome: home });
+		const { pi, handlers } = fakePi();
+		gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home }, { activeProfile: () => "team" });
+		const { ctx, ui } = fakeContext();
+		await fire(handlers, "session_start", ctx);
+		const node = Symbol.for("@earendil-works/pi-tui/layout-node");
+		const root = { render: () => ["transcript"], invalidate() {}, [node]: () => ({ type: "vstack", entries: [] }) };
+		const tui = { mode: "fullscreen", terminal: { rows: 40, columns: 160 }, layoutRoot: root, requestRender() {} };
+		const statuses = new Map([["gentle:mode", "Permissions: SUPER-YOLO"], ["gentle:yolo", "💥 SUPER YOLO ON — no permission prompts; private paths stay blocked"], ["gentle-pi", "🧠 gentle-pi · ready"]]);
+		const factory = ui.footerFactory as (tui: unknown, theme: ShellBarTheme, data: unknown) => { render(width: number): string[]; dispose(): void };
+		const footer = factory(tui, plainTheme as unknown as ShellBarTheme, { getGitBranch: () => "main", getExtensionStatuses: () => statuses, getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+		t.after(() => footer.dispose());
+		root[node]();
+		const rail = stripAnsi(sidebarState(tui as unknown as TUI).parts.get("footer")!.render(48).join("\n"));
+		assert.doesNotMatch(rail, /Permissions: SUPER-YOLO|SUPER YOLO ON/, `${header}: the bar shows the mode; the rail does not repeat it`);
+		assert.match(rail, /gentle-pi · ready/, `${header}: other integrations stay`);
+		assert.match(rail, /no permission prompts/, `${header}: the rail still says what the mode means`);
+	}
+});
+
+test("repeated [ Panel ] or /gentle:panel opens never stack sheets: one stays open until it closes", async () => {
+	const { pi, commands } = fakePi();
+	gentleShell(pi, {});
+	const { ctx, ui } = fakeContext();
+	const open = () => commands.get("gentle:panel")!.handler("", ctx);
+	const before = ui.customOptions!.length;
+	const first = open();
+	const again = [open(), open(), open()];
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(ui.customOptions!.length, before + 1, "four clicks open one sheet");
+	ui.overlayView!.handleInput("\x1b");
+	await Promise.all([first, ...again]);
+	const reopened = open();
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(ui.customOptions!.length, before + 2, "after one escape the sheet opens again");
+	ui.overlayView!.handleInput("\x1b");
+	await reopened;
+});
+
+test("on a transparent rail a click on a section card's title folds that section, and the rail has no key hints row", async (t) => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	const previous = cardStyle();
+	t.after(() => setCardStyle(previous));
+	for (const style of [CARD_STYLE.NEON, CARD_STYLE.FLOAT]) {
+		writeCardStyle(style, { gentlePiConfigHome: home });
+		writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, headerPlacement: "split" }, { gentlePiConfigHome: home });
+		const { pi, handlers } = fakePi();
+		gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home });
+		const { ctx, ui } = fakeContext();
+		await fire(handlers, "session_start", ctx);
+		const painted = { ...plainTheme, bg: (_role: string, text: string) => `\x1b[48;5;22m${text}\x1b[49m` };
+		(ctx.ui as unknown as MutablePromptThemeHost).theme = painted as unknown as typeof ctx.ui.theme;
+		const node = Symbol.for("@earendil-works/pi-tui/layout-node");
+		const root = { render: () => ["transcript"], invalidate() {}, [node]: () => ({ type: "vstack", gap: 0, entries: [] }) };
+		const tui = { mode: "fullscreen", terminal: { rows: 40, columns: 160 }, layoutRoot: root, requestRender() {} };
+		const statuses = new Map([["gentle-pi", "🧠 gentle-pi · ready"]]);
+		const factory = ui.footerFactory as (tui: unknown, theme: ShellBarTheme, data: unknown) => { render(width: number): string[]; dispose(): void };
+		const footer = factory(tui, painted as unknown as ShellBarTheme, { getGitBranch: () => "main", getExtensionStatuses: () => statuses, getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+		t.after(() => footer.dispose());
+		type Node = { type?: string; entries?: { component: unknown }[] };
+		const findRail = (value: unknown): { render(width: number): string[]; handleMouse(event: unknown): { handled?: boolean } | undefined } | undefined => {
+			const component = value as { [key: symbol]: () => Node; handleMouse?: unknown; getContentWidth?: unknown };
+			if (typeof component?.getContentWidth === "function") return component as never;
+			const layout = typeof component?.[node] === "function" ? component[node]() : undefined;
+			for (const entry of layout?.entries ?? []) { const found = findRail(entry.component); if (found) return found; }
+			return undefined;
+		};
+		const rail = findRail(root)!;
+		assert.ok(rail, `${style}: the rail is mounted`);
+		const text = () => rail.render(50).map(stripAnsi);
+		assert.doesNotMatch(text().join("\n"), /alt\+u usage|\/ commands/, `${style}: the rail has no key hints row`);
+		const title = text().findIndex((row) => row.includes("INTEGRATIONS"));
+		assert.ok(title >= 0 && text().some((row) => row.includes("gentle-pi · ready")), `${style}: Integrations shows its rows`);
+		const click = (x: number, y: number) => ({ type: "click", button: "left", x, y, screenX: 110 + x, screenY: y, width: 50, height: 38, shift: false, alt: false, ctrl: false });
+		assert.equal(rail.handleMouse(click(6, title))?.handled, true, `${style}: the card title row takes the click`);
+		root[node]();
+		assert.ok(!text().some((row) => row.includes("gentle-pi · ready")), `${style}: the click folded Integrations`);
+		const folded = text().findIndex((row) => row.includes("INTEGRATIONS"));
+		assert.equal(rail.handleMouse(click(1, folded))?.handled, true, `${style}: the card's left edge on the title row also folds`);
+		root[node]();
+		assert.ok(text().some((row) => row.includes("gentle-pi · ready")), `${style}: a second click unfolds it`);
+		await fire(handlers, "session_shutdown", ctx);
+	}
+});
+
+test("on a transparent rail hovering a section card's title paints it in the hover role, like the other rail controls", async (t) => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	const previous = cardStyle();
+	t.after(() => setCardStyle(previous));
+	for (const style of [CARD_STYLE.NEON, CARD_STYLE.FLOAT]) {
+		writeCardStyle(style, { gentlePiConfigHome: home });
+		writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, headerPlacement: "split" }, { gentlePiConfigHome: home });
+		const { pi, handlers } = fakePi();
+		gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home });
+		const { ctx, ui } = fakeContext();
+		await fire(handlers, "session_start", ctx);
+		// The hover role as real SGR, the way a terminal theme paints it.
+		// Every role paints, so a leaked or overridden hover shows up as in a terminal.
+		const painted = { ...plainTheme, fg: (role: string, text: string) => `\x1b[${role === "warning" ? 33 : 37}m${text}\x1b[39m`, bg: (_role: string, text: string) => `\x1b[48;5;22m${text}\x1b[49m` };
+		(ctx.ui as unknown as MutablePromptThemeHost).theme = painted as unknown as typeof ctx.ui.theme;
+		const node = Symbol.for("@earendil-works/pi-tui/layout-node");
+		const root = { render: () => ["transcript"], invalidate() {}, [node]: () => ({ type: "vstack", gap: 0, entries: [] }) };
+		const tui = { mode: "fullscreen", terminal: { rows: 40, columns: 160 }, layoutRoot: root, requestRender() {} };
+		const statuses = new Map([["gentle-pi", "🧠 gentle-pi · ready"]]);
+		const factory = ui.footerFactory as (tui: unknown, theme: ShellBarTheme, data: unknown) => { render(width: number): string[]; dispose(): void };
+		const footer = factory(tui, painted as unknown as ShellBarTheme, { getGitBranch: () => "main", getExtensionStatuses: () => statuses, getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+		t.after(() => footer.dispose());
+		type Node = { entries?: { component: unknown }[] };
+		const findRail = (value: unknown): { render(width: number): string[]; handleMouse(event: unknown): { handled?: boolean } | undefined } | undefined => {
+			const component = value as { [key: symbol]: () => Node; getContentWidth?: unknown };
+			if (typeof component?.getContentWidth === "function") return component as never;
+			const layout = typeof component?.[node] === "function" ? component[node]() : undefined;
+			for (const entry of layout?.entries ?? []) { const found = findRail(entry.component); if (found) return found; }
+			return undefined;
+		};
+		const rail = findRail(root)!;
+		const plain = (row: string) => stripAnsi(row);
+		// The hover role opens right before the title text, with no other color in between.
+		const hovered = /\x1b\[33mINTEGRATIONS/;
+		const title = rail.render(50).findIndex((row) => plain(row).includes("INTEGRATIONS"));
+		assert.doesNotMatch(rail.render(50)[title]!, hovered, `${style}: not hovered yet`);
+		const move = (x: number, y: number) => ({ type: "move", button: "none", x, y, screenX: 110 + x, screenY: y, width: 50, height: 38, shift: false, alt: false, ctrl: false });
+		assert.ok(rail.handleMouse(move(8, title))?.handled, `${style}: the title row takes the hover`);
+		root[node]();
+		const row = rail.render(50).find((line) => plain(line).includes("INTEGRATIONS"))!;
+		assert.match(row, hovered, `${style}: the hovered card title is painted in the hover role`);
+		assert.equal((plain(row).match(/[▾▸✿]/g) ?? []).length, 1, `${style}: one glyph, the section's own`);
+		await fire(handlers, "session_shutdown", ctx);
+	}
 });

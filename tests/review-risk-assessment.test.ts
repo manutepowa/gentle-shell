@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createGentleAiExtension, __testing } from "../extensions/gentle-ai.ts";
@@ -188,11 +190,9 @@ test("decodeReviewAssessmentV1 rejects malformed consumed, review_due, and revie
 	}
 });
 
-// gentle-pi#1175 (T2): the native schema fixes review_due by reason
-// (true for high_risk and slice_budget_reached, false for passive,
-// under_budget, and already_reviewed). Consumed candidates must report
-// already_reviewed, but an acknowledged predecessor plus a passive delta can
-// also produce that reason without consuming this exact candidate (#1954).
+// Native review_due/review_due_reason/consumed combinations; the decoder
+// reads them as-is. An acknowledged predecessor plus a passive delta can
+// report already_reviewed without consuming this candidate (#1954).
 interface ReviewDuePair {
 	reason: string;
 	due: boolean;
@@ -228,18 +228,6 @@ test("decodeReviewAssessmentV1 accepts every consistent review_due/review_due_re
 	assert.equal(decodeReviewAssessmentV1(newEnvelope({ next_transition: undefined })).reviewDueReason, "high_risk");
 });
 
-test("decodeReviewAssessmentV1 rejects a review_due boolean that contradicts review_due_reason", () => {
-	for (const pair of CONSISTENT_REVIEW_DUE_PAIRS) {
-		const contradictory = newEnvelope({
-			candidate: { kind: "current-changes", consumed: pair.consumed },
-			review_due: !pair.due,
-			review_due_reason: pair.reason,
-			next_transition: undefined,
-		});
-		assert.throws(() => decodeReviewAssessmentV1(contradictory), TypeError, `review_due ${!pair.due} with ${pair.reason} must be rejected`);
-	}
-});
-
 function reviewedPredecessorEnvelope(): Record<string, unknown> {
 	// The executable range still has medium risk; only the delta after the
 	// acknowledged committed predecessor is a passive ODD note.
@@ -266,29 +254,6 @@ test("decodeReviewAssessmentV1 accepts an already-reviewed predecessor without c
 	assert.equal(Object.hasOwn(decoded, "nextTransition"), false);
 });
 
-test("decodeReviewAssessmentV1 rejects already_reviewed with missing consumed evidence", () => {
-	// Native v2 requires consumed; older envelopes omit the entire due pair.
-	assert.throws(
-		() => decodeReviewAssessmentV1(newEnvelope({ candidate: { kind: "current-changes" }, review_due: false, review_due_reason: "already_reviewed", next_transition: undefined })),
-		TypeError,
-	);
-});
-
-test("decodeReviewAssessmentV1 rejects a consumed candidate reported with any reason other than already_reviewed", () => {
-	for (const pair of CONSISTENT_REVIEW_DUE_PAIRS.filter((entry) => entry.reason !== "already_reviewed")) {
-		assert.throws(
-			() => decodeReviewAssessmentV1(newEnvelope({
-				candidate: { kind: "current-changes", consumed: true },
-				review_due: pair.due,
-				review_due_reason: pair.reason,
-				next_transition: pair.due ? nextTransition() : undefined,
-			})),
-			TypeError,
-			`consumed with ${pair.reason} must be rejected`,
-		);
-	}
-});
-
 test("decodeReviewAssessmentV1 still accepts an older envelope without the review_due pair", () => {
 	assert.equal(decodeReviewAssessmentV1(validEnvelope()).risk, "medium");
 	assert.equal(Object.hasOwn(decodeReviewAssessmentV1(validEnvelope({ risk: "passive", reasons: [] })), "reviewDue"), false);
@@ -299,7 +264,7 @@ test("decodeReviewAssessmentV1 rejects only one of the review_due/review_due_rea
 	assert.throws(() => decodeReviewAssessmentV1(validEnvelope({ review_due_reason: "passive" })), TypeError);
 });
 
-test("decodeReviewAssessmentV1 rejects a malformed next_transition or one not backed by review_due true", () => {
+test("decodeReviewAssessmentV1 rejects a malformed next_transition", () => {
 	const malformed: Record<string, unknown>[] = [
 		nextTransition({ operation: "review.start" }),
 		nextTransition({ extra: true }),
@@ -318,8 +283,16 @@ test("decodeReviewAssessmentV1 rejects a malformed next_transition or one not ba
 		assert.throws(() => decodeReviewAssessmentV1(newEnvelope({ next_transition: transition })), TypeError, `next_transition ${JSON.stringify(transition)} must be rejected`);
 	}
 	assert.throws(() => decodeReviewAssessmentV1(newEnvelope({ next_transition: null })), TypeError);
-	assert.throws(() => decodeReviewAssessmentV1(newEnvelope({ review_due: false, review_due_reason: "passive" })), TypeError, "next_transition requires review_due true");
-	assert.throws(() => decodeReviewAssessmentV1(validEnvelope({ next_transition: nextTransition() })), TypeError, "next_transition requires review_due true");
+});
+
+test("decodeReviewAssessmentV1 decodes the native due value as-is and never audits its coherence", () => {
+	const decoded = decodeReviewAssessmentV1(newEnvelope({ review_due: false, review_due_reason: "high_risk", next_transition: nextTransition() }));
+	assert.equal(decoded.reviewDue, false);
+	assert.equal(decoded.reviewDueReason, "high_risk");
+	assert.deepEqual(decoded.nextTransition, nextTransition());
+	const consumed = decodeReviewAssessmentV1(newEnvelope({ candidate: { kind: "current-changes", consumed: true }, review_due: true, review_due_reason: "under_budget", next_transition: undefined }));
+	assert.equal(consumed.reviewDue, true);
+	assert.equal(consumed.candidate.consumed, true);
 });
 
 test("decodeReviewAssessmentV1 ignores unknown top-level fields and never projects them", () => {
@@ -635,6 +608,75 @@ const ctx = { cwd: process.cwd() } as ExtensionContext;
 // Size high-risk item. Tests whose subject is "closure or a decline never
 // removes the verifier the plan requires" pass it so a verifier is required.
 const ESCALATE = { escalate: { item: 3, reason: "changes a published export" } } as const;
+
+for (const [label, input] of [["normal", undefined], ["escalated", ESCALATE], ["untrusted closure", { nativeReviewOutcome: "closed" }]] as const) test(`RDD off registered assess ${label} skips native calls and retains verification`, async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "rdd-off-assess-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	execFileSync("git", ["init", "-q"], { cwd: root, env: { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" } });
+	const state = join(root, "state.json");
+	writeFileSync(state, '{"unchanged":true}\n');
+	const calls = { mode: 0, assess: 0, target: 0 };
+	const cli = {
+		reviewMode: async () => { calls.mode++; return { operation: "status", scope: "clone", status: { global: "off", cloneLocal: "", effective: "off", source: "global" } }; },
+		assess: async () => { calls.assess++; return decodeReviewAssessmentV1(newEnvelope()); },
+		targetStatus: async () => { calls.target++; return { applicability: "current_target", targetIdentity: "fixture" }; },
+	} as unknown as NativeReviewCli;
+	const tool = reviewControllerTool(cli);
+	const context = { cwd: root } as ExtensionContext;
+	{
+		const result = await tool.execute("off", { operation: "assess", workspaceRoot: root, ...(input === undefined ? {} : { input: JSON.stringify(input) }) }, undefined, undefined, context);
+		const escalated = input !== undefined && "escalate" in input;
+		const risk = escalated ? VERIFICATION_TIER.HIGH : VERIFICATION_TIER.MEDIUM;
+		assert.deepEqual(result.details, {
+			operation: "assess", schema: "gentle-pi.review-assessment-plan/v1", risk, nativeRisk: "unassessable",
+			...(escalated ? { agentEscalation: { item: 3, label: "changing or removing contracts others already consume", reason: ESCALATE.escalate.reason, applied: true } } : {}),
+			reasons: [{ code: "rdd-off-assessment-skipped", detail: "Native assessment skipped because receipt-driven development is off; changed counts were not measured." }],
+			changedPaths: 0, changedLines: 0, candidate: null, rddLine: "off", nativeReviewOutcome: "unknown", outcome_source: "unknown",
+			writerProfile: "small", writerProfileSource: "fallback",
+			plan: verificationPlan({ rddLine: RDD_LINE.OFF, risk, writerProfile: WRITER_PROFILE.SMALL, nativeReviewOutcome: NATIVE_REVIEW_OUTCOME.UNKNOWN }),
+			workspace_root: realpathSync(root),
+		});
+		assert.deepEqual(result.content, [{ type: "text", text: JSON.stringify(result.details) }]);
+	}
+	assert.deepEqual(calls, { mode: 1, assess: 0, target: 0 });
+	await assert.rejects(() => tool.execute("invalid", { operation: "assess", input: JSON.stringify({ baseRef: "HEAD" }) }, undefined, undefined, context), { message: "Review assess baseRef requires committedOnly: true" });
+	await assert.rejects(() => tool.execute("cancelled", { operation: "assess" }, AbortSignal.abort(), undefined, context), { message: "Review controller operation was cancelled" });
+	assert.deepEqual(calls, { mode: 1, assess: 0, target: 0 });
+	assert.equal(readFileSync(state, "utf8"), '{"unchanged":true}\n');
+});
+
+test("registered assess preserves on, malformed and failed mode paths without using a prior off result", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "rdd-assess-modes-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	execFileSync("git", ["init", "-q"], { cwd: root, env: { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" } });
+	for (const mode of ["on", "malformed", "failed"] as const) {
+		const calls = { mode: 0, assess: 0, target: 0 };
+		let first = true;
+		const cli = {
+			reviewMode: async () => {
+				calls.mode++;
+				if (first) { first = false; return { status: { effective: "off", source: "global" } }; }
+				if (mode === "failed") throw new Error("mode unavailable");
+				return { status: { effective: mode === "on" ? "on" : "off", source: mode === "malformed" ? "invalid" : "global" } };
+			},
+			assess: async () => { calls.assess++; return decodeReviewAssessmentV1(newEnvelope()); },
+			targetStatus: async () => { calls.target++; return { applicability: "current_target", targetIdentity: "fixture" }; },
+		} as unknown as NativeReviewCli;
+		const tool = reviewControllerTool(cli);
+		const context = { cwd: root } as ExtensionContext;
+		await tool.execute("off", { operation: "assess" }, undefined, undefined, context);
+		assert.deepEqual(calls, { mode: 1, assess: 0, target: 0 });
+		const result = await tool.execute(mode, { operation: "assess" }, undefined, undefined, context);
+		const details = result.details as Record<string, unknown>;
+		assert.deepEqual(calls, { mode: 2, assess: 1, target: 1 }, mode);
+		assert.equal(details.rddLine, mode === "on" ? "on" : "unknown");
+		assert.equal(details.nativeRisk, "high");
+		assert.equal(details.risk, "medium");
+		assert.equal(details.reviewDue, true);
+		assert.deepEqual(details.nextTransition, nextTransition());
+		assert.deepEqual(result.content, [{ type: "text", text: JSON.stringify(result.details) }]);
+	}
+});
 
 // Changed with verification by named risk: an unassessable candidate no longer
 // verifies like high; the plan is medium and the native tier stays visible.
@@ -1028,9 +1070,9 @@ test("gentle_review assess: an unassessable candidate is never closed", async ()
 test("gentle_review assess: derived closure only changes the RDD on-path; RDD off plans are unchanged", async () => {
 	for (const risk of ["passive", "medium", "high"] as const) {
 		for (const consumed of [true, false]) {
-			// The plan follows verificationRisk (native high without escalate is medium).
+			// Off skips native assessment, so its fallback is unassessable even for a passive fixture.
 			const off = await assessWith(closureCli({ rdd: "off", risk, consumed }), { writerModelId: "claude-sonnet-5", writerEffort: "high" });
-			const expectedOff = verificationPlan({ rddLine: RDD_LINE.OFF, risk: verificationRisk(risk, undefined), writerProfile: WRITER_PROFILE.LARGE });
+			const expectedOff = verificationPlan({ rddLine: RDD_LINE.OFF, risk: verificationRisk(VERIFICATION_TIER.UNASSESSABLE, undefined), writerProfile: WRITER_PROFILE.LARGE });
 			assert.deepEqual(off.plan, { ...expectedOff }, `off ${risk} consumed ${consumed}`);
 			const on = await assessWith(closureCli({ rdd: "on", risk, consumed }), { writerModelId: "claude-sonnet-5", writerEffort: "high" });
 			const expectedOn = verificationPlan({ rddLine: RDD_LINE.ON, risk: verificationRisk(risk, undefined), writerProfile: WRITER_PROFILE.LARGE, nativeReviewOutcome: consumed ? NATIVE_REVIEW_OUTCOME.CLOSED : NATIVE_REVIEW_OUTCOME.UNKNOWN });
@@ -1228,16 +1270,27 @@ for (const selection of [
 	{ untrackedScope: "exclude", expectedUntrackedInventory: "inventory-v1" },
 	{ untrackedScope: "select", expectedUntrackedInventory: "inventory-v1", intendedUntracked: ["new/file.ts", "notes.md"] },
 ] as const) {
-	test(`native and facade assess forward explicit ${selection.untrackedScope} without choosing scope`, async () => {
+	test(`native and facade assess forward explicit ${selection.untrackedScope} without choosing scope`, async (t) => {
+		// Own repository with its own origin/main: the facade pins a resolvable
+		// committed baseRef to its commit, so the real checkout's refs (present on
+		// push CI, absent on pull-request CI) must not decide the forwarded argv.
+		const root = realpathSync(mkdtempSync(join(tmpdir(), "assess-forward-selection-")));
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const gitEnv = { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+		const fixtureGit = (...args: string[]): string => execFileSync("git", args, { cwd: root, env: gitEnv, encoding: "utf8" }).trim();
+		fixtureGit("init", "-q");
+		fixtureGit("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q", "--allow-empty", "-m", "base");
+		fixtureGit("update-ref", "refs/remotes/origin/main", "HEAD");
+		const pinnedBase = fixtureGit("rev-parse", "refs/remotes/origin/main");
 		const queue = queuedAdapter([{ stdout: JSON.stringify(validEnvelope()) }, { stdout: JSON.stringify(validEnvelope()) }]);
 		const client = nativeClient(queue.adapter);
-		await client.assess({ cwd: process.cwd(), ...selection });
+		await client.assess({ cwd: root, ...selection });
 		const tool = reviewControllerTool({ assess: client.assess.bind(client) });
-		const result = await tool.execute("selected", { operation: "assess", input: JSON.stringify({ ...selection, baseRef: "origin/main", committedOnly: true }) }, undefined, undefined, ctx);
+		const result = await tool.execute("selected", { operation: "assess", input: JSON.stringify({ ...selection, baseRef: "origin/main", committedOnly: true }) }, undefined, undefined, { cwd: root } as ExtensionContext);
 		assert.equal((result.details as { risk: string }).risk, "medium");
 		const flags = [`--untracked-scope=${selection.untrackedScope}`, "--expected-untracked-inventory=inventory-v1", ...(selection.untrackedScope === "select" ? selection.intendedUntracked.map((path) => `--intended-untracked=${path}`) : [])];
-		assert.deepEqual(queue.calls[0].arguments, ["review", "assess", "--cwd", process.cwd(), ...flags, "--json"]);
-		assert.deepEqual(queue.calls[1].arguments, ["review", "assess", "--cwd", process.cwd(), "--base-ref", "origin/main", "--committed-only", ...flags, "--json"]);
+		assert.deepEqual(queue.calls[0].arguments, ["review", "assess", "--cwd", root, ...flags, "--json"]);
+		assert.deepEqual(queue.calls[1].arguments, ["review", "assess", "--cwd", root, "--base-ref", pinnedBase, "--committed-only", ...flags, "--json"]);
 	});
 }
 
@@ -1382,4 +1435,40 @@ test("native assess: a wrong schema or unrecognized risk value fails closed as s
 		() => nativeClient(badRisk.adapter).assess!({ cwd: process.cwd() }),
 		(error: unknown) => error instanceof NativeReviewCliError && error.code === NATIVE_REVIEW_ERROR_CODE.SCHEMA_INCOMPATIBLE,
 	);
+});
+
+test("#3169: gentle_review assess of a committed range excludes untracked files with the native inventory, leaving explicit and workspace assessments alone", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "assess-untracked-exclusion-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const gitEnv = { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+	const fixtureGit = (...args: string[]): string => execFileSync("git", args, { cwd: root, env: gitEnv, encoding: "utf8" }).trim();
+	fixtureGit("init", "-q");
+	fixtureGit("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q", "--allow-empty", "-m", "base");
+	const base = fixtureGit("rev-parse", "HEAD");
+	writeFileSync(join(root, "body.md"), "untracked PR body\n");
+	const statusCalls: Array<Record<string, unknown>> = [], assessCalls: Array<Record<string, unknown>> = [];
+	const tool = reviewControllerTool({
+		targetStatus: async (request) => { if (request.baseRef !== undefined) statusCalls.push({ ...request }); return { eligibleUntrackedInventory: "sha256:native-inventory" } as unknown as ReviewStatusV3; },
+		assess: async (request) => {
+			assessCalls.push({ ...request });
+			return { schema: REVIEW_ASSESSMENT_SCHEMA, risk: "medium", reasons: [], changedPaths: 1, changedLines: 1, candidate: { kind: "base-diff", baseRef: request.baseRef }, reviewDue: false };
+		},
+	});
+	const run = (input: Record<string, unknown>) => tool.execute("untracked", { operation: "assess", input: JSON.stringify(input) }, undefined, undefined, { cwd: root } as ExtensionContext);
+
+	const committed = await run({ baseRef: base, committedOnly: true });
+	assert.equal((committed.details as { nativeRisk: string }).nativeRisk, "medium");
+	assert.deepEqual(statusCalls.map(({ signal: _signal, ...rest }) => rest), [{ cwd: root, baseRef: base, committedOnly: true, agent: "pi" }]);
+	assert.equal(assessCalls[0].untrackedScope, "exclude");
+	assert.equal(assessCalls[0].expectedUntrackedInventory, "sha256:native-inventory");
+
+	statusCalls.length = 0; assessCalls.length = 0;
+	await run({ baseRef: base, committedOnly: true, untrackedScope: "select", expectedUntrackedInventory: "sha256:caller", intendedUntracked: ["body.md"] });
+	assert.equal(statusCalls.length, 0, "an explicit caller declaration is never replaced");
+	assert.deepEqual([assessCalls[0].untrackedScope, assessCalls[0].expectedUntrackedInventory, assessCalls[0].intendedUntracked], ["select", "sha256:caller", ["body.md"]]);
+
+	statusCalls.length = 0; assessCalls.length = 0;
+	await run({});
+	assert.equal(statusCalls.length, 0, "a workspace assessment never silently narrows its candidate");
+	assert.ok(!("untrackedScope" in assessCalls[0]));
 });

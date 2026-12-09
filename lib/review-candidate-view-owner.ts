@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { conservativeOwnerDeathProofV1 } from "./review-lock.ts";
 
@@ -28,7 +28,7 @@ const WINDOWS_ADMINISTRATORS = "S-1-5-32-544";
 const WINDOWS_SYSTEM_DIRECTORY = "\\\\?\\GLOBALROOT\\SystemRoot\\System32";
 
 // Cold or contended Windows hosts can take several seconds to start a process
-// (whoami/PowerShell/icacls), and owner preparation runs many probes in
+// (whoami/PowerShell), and owner preparation runs many probes in
 // sequence. Each probe gets a bounded, configurable timeout, plus one bounded
 // retry of the idempotent system probe; authority validation is never retried
 // or weakened because it happens after the probe returns.
@@ -56,7 +56,7 @@ export function withWindowsSystemProbeRetry<T>(probe: () => T): T {
 	}
 }
 
-function windowsSystemExecutable(name: "whoami.exe" | "icacls.exe" | "WindowsPowerShell\\v1.0\\powershell.exe"): string {
+function windowsSystemExecutable(name: "whoami.exe" | "WindowsPowerShell\\v1.0\\powershell.exe"): string {
 	try {
 		return realpathSync.native(join(WINDOWS_SYSTEM_DIRECTORY, name));
 	} catch {
@@ -69,28 +69,6 @@ function windowsUserSid(): string {
 	const matches = output.match(/S-\d+(?:-\d+)+/gi) ?? [];
 	if (matches.length !== 1) throw new Error("Windows user SID is unavailable");
 	return matches[0]!.toUpperCase();
-}
-
-function windowsLocalAdministratorSid(): string {
-	const script = "$ErrorActionPreference='Stop';$descriptor=New-Object System.Security.AccessControl.RawSecurityDescriptor 'D:(A;;FA;;;LA)';$descriptor.DiscretionaryAcl[0].SecurityIdentifier.Value";
-	const systemRoot = dirname(dirname(windowsSystemExecutable("whoami.exe")));
-	const output = withWindowsSystemProbeRetry(() => execFileSync(windowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", timeout: resolveWindowsSystemProbeTimeoutMs(), maxBuffer: 4096, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, env: { ...process.env, SystemRoot: systemRoot } }));
-	const matches = output.match(/S-\d+(?:-\d+)+/gi) ?? [];
-	if (matches.length !== 1 || !isWindowsSid(matches[0]!)) throw new Error("Windows local Administrator SID is unavailable");
-	return matches[0]!.toUpperCase();
-}
-
-function windowsDacl(path: string): string {
-	const archive = `.gentle-ai-acl-${randomUUID()}.txt`;
-	const archivePath = join(dirname(path), archive);
-	try {
-		withWindowsSystemProbeRetry(() => execFileSync(windowsSystemExecutable("icacls.exe"), [path, "/save", archive, "/c"], { cwd: dirname(path), encoding: "utf8", timeout: resolveWindowsSystemProbeTimeoutMs(), maxBuffer: 16384, stdio: ["ignore", "pipe", "pipe"], windowsHide: true }));
-		const sddl = readFileSync(archivePath, "utf16le").match(/D:[^\r\n]+/)?.[0];
-		if (sddl === undefined) throw new Error("Windows DACL is unavailable");
-		return sddl;
-	} finally {
-		try { unlinkSync(archivePath); } catch {}
-	}
 }
 
 export type WindowsDaclValidationReason = "protection" | "ace-count" | "ace-shape" | "ace-type" | "ace-flags" | "ace-rights" | "ace-reserved-fields" | "ace-trustee" | "ace-duplicate";
@@ -168,8 +146,68 @@ interface WindowsAclIdentity {
 
 type WindowsObjectKind = "file" | "directory";
 
-function windowsAclIdentity(): WindowsAclIdentity {
-	return { user: windowsUserSid(), localAdministrator: windowsLocalAdministratorSid() };
+interface WindowsAclProbeSnapshot extends WindowsAclIdentity {
+	entries: readonly { index: number; owner: string; dacl: string }[];
+}
+
+export function decodeWindowsAclProbe(payload: string, count: number): WindowsAclProbeSnapshot {
+	const invalid = () => new Error("Windows ACL probe response is invalid");
+	if (!Number.isInteger(count) || count < 1 || count > 3 || payload.length > 65536) throw invalid();
+	let parsed: unknown;
+	try { parsed = JSON.parse(payload); } catch { throw invalid(); }
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw invalid();
+	const value = parsed as Record<string, unknown>;
+	if (Object.keys(value).sort().join(",") !== "entries,localAdministrator,schema,user" || value.schema !== "gentle-pi.windows-acl-probe/v1" ||
+		typeof value.user !== "string" || !isWindowsSid(value.user) || typeof value.localAdministrator !== "string" || !isWindowsSid(value.localAdministrator) ||
+		!Array.isArray(value.entries) || value.entries.length !== count) throw invalid();
+	const entries = value.entries.map((entry: unknown, index) => {
+		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) throw invalid();
+		const item = entry as Record<string, unknown>;
+		if (Object.keys(item).sort().join(",") !== "dacl,index,owner" || item.index !== index || typeof item.owner !== "string" || !isWindowsSid(item.owner) ||
+			typeof item.dacl !== "string" || item.dacl.length === 0 || item.dacl.length > 16384) throw invalid();
+		return { index, owner: item.owner.toUpperCase(), dacl: item.dacl };
+	});
+	return { user: value.user.toUpperCase(), localAdministrator: value.localAdministrator.toUpperCase(), entries };
+}
+
+// One fresh, read-only observation per synchronous boundary. Never retain a
+// snapshot across calls, Git or makeWritable callbacks. Paths travel through
+// UTF-8 stdin, not interpolated script text or length-limited environment values.
+function windowsAclProbe(requests: readonly { path: string; kind: WindowsObjectKind }[]): WindowsAclProbeSnapshot {
+	if (requests.length < 1 || requests.length > 3 || requests.some(request => request.path.length === 0 || request.path.length > 32767 || request.path.includes("\0") || !["file", "directory"].includes(request.kind))) throw new WindowsOwnerValidationError();
+	const script = `$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+[Console]::InputEncoding=[System.Text.Encoding]::UTF8
+[object[]]$requests=ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd())
+$user=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$descriptor=New-Object System.Security.AccessControl.RawSecurityDescriptor 'D:(A;;FA;;;LA)'
+$administrator=$descriptor.DiscretionaryAcl[0].SecurityIdentifier.Value
+$sections=[System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access
+$entries=@(for($i=0;$i -lt $requests.Count;$i++) {
+  $request=$requests[$i]
+  if($request.kind -eq 'file') { $acl=[System.IO.File]::GetAccessControl($request.path,$sections) }
+  elseif($request.kind -eq 'directory') { $acl=[System.IO.Directory]::GetAccessControl($request.path,$sections) }
+  else { throw 'Invalid object kind' }
+  [pscustomobject]@{index=$i;owner=$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value;dacl=$acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access)}
+})
+@{schema='gentle-pi.windows-acl-probe/v1';user=$user;localAdministrator=$administrator;entries=$entries} | ConvertTo-Json -Compress -Depth 4`;
+	const systemRoot = dirname(dirname(windowsSystemExecutable("whoami.exe")));
+	let output: string;
+	try {
+		output = withWindowsSystemProbeRetry(() => execFileSync(windowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", input: JSON.stringify(requests), timeout: resolveWindowsSystemProbeTimeoutMs(), maxBuffer: 65536, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env: { ...process.env, SystemRoot: systemRoot } }));
+	} catch { throw new WindowsOwnerValidationError(); }
+	// Invalid responses and authority failures are validated outside the retry.
+	return decodeWindowsAclProbe(output, requests.length);
+}
+
+function assertWindowsAclObservations(requests: readonly { path: string; kind: WindowsObjectKind; protectedDacl: boolean }[], identity?: WindowsAclIdentity): WindowsAclIdentity {
+	const snapshot = windowsAclProbe(requests);
+	if (identity !== undefined && (snapshot.user !== identity.user || snapshot.localAdministrator !== identity.localAdministrator)) throw new WindowsOwnerValidationError();
+	for (const entry of snapshot.entries) {
+		validatePrivateWindowsOwner(entry.owner, snapshot.user);
+		validatePrivateWindowsDacl(entry.dacl, snapshot.user, requests[entry.index]!.protectedDacl, snapshot.localAdministrator);
+	}
+	return { user: snapshot.user, localAdministrator: snapshot.localAdministrator };
 }
 
 function windowsOwnerSid(path: string, kind: WindowsObjectKind): string {
@@ -193,12 +231,11 @@ export function assertTrustedWindowsOwner(path: string, kind: WindowsObjectKind)
 	validatePrivateWindowsOwner(windowsOwnerSid(path, kind), windowsUserSid());
 }
 
-function assertPrivateWindowsDacl(path: string, kind: WindowsObjectKind, protectedDacl: boolean, identity: WindowsAclIdentity = windowsAclIdentity()): void {
-	validatePrivateWindowsOwner(windowsOwnerSid(path, kind), identity.user);
-	validatePrivateWindowsDacl(windowsDacl(path), identity.user, protectedDacl, identity.localAdministrator);
+function assertPrivateWindowsDacl(path: string, kind: WindowsObjectKind, protectedDacl: boolean, identity?: WindowsAclIdentity): void {
+	assertWindowsAclObservations([{ path, kind, protectedDacl }], identity);
 }
 
-function enforcePrivateWindowsDacl(path: string, identity: WindowsAclIdentity = windowsAclIdentity()): void {
+function enforcePrivateWindowsDacl(path: string, identity: WindowsAclIdentity): void {
 	validatePrivateWindowsOwner(windowsOwnerSid(path, "directory"), identity.user);
 	const { user, localAdministrator } = identity;
 	const sddl = `D:P(A;OICI;FA;;;${user})(A;OICI;FA;;;${WINDOWS_SYSTEM})(A;OICI;FA;;;${WINDOWS_ADMINISTRATORS})`;
@@ -208,25 +245,32 @@ function enforcePrivateWindowsDacl(path: string, identity: WindowsAclIdentity = 
 	assertPrivateWindowsDacl(path, "directory", true, identity);
 }
 
-function privateWindowsDacl(path: string, kind: WindowsObjectKind, protectedDacl: boolean, enforce = false, windowsIdentity?: WindowsAclIdentity): void {
+function privateWindowsDacl(path: string, kind: WindowsObjectKind, protectedDacl: boolean, windowsIdentity?: WindowsAclIdentity): void {
 	if (testingWindowsAclAuthority !== undefined) return testingWindowsAclAuthority(path);
-	if (enforce) enforcePrivateWindowsDacl(path, windowsIdentity);
-	else assertPrivateWindowsDacl(path, kind, protectedDacl, windowsIdentity);
+	assertPrivateWindowsDacl(path, kind, protectedDacl, windowsIdentity);
 }
 
-function privateWindowsCandidateOwnerBoundary(commonDir: string, enforce = false, windowsIdentity?: WindowsAclIdentity): void {
+function privateWindowsCandidateOwnerBoundary(commonDir: string, enforce = false): WindowsAclIdentity | undefined {
 	const boundary = [commonDir, join(commonDir, "gentle-ai"), join(commonDir, "gentle-ai", "candidate-views")];
 	if (testingWindowsAclAuthority !== undefined) {
 		for (const path of boundary) testingWindowsAclAuthority(path);
 		return;
 	}
-	const identity = windowsIdentity ?? windowsAclIdentity();
-	if (enforce) {
-		for (const path of boundary) validatePrivateWindowsOwner(windowsOwnerSid(path, "directory"), identity.user);
-		for (const path of boundary) enforcePrivateWindowsDacl(path, identity);
-		return;
+	if (!enforce) return assertWindowsAclObservations(boundary.map(path => ({ path, kind: "directory", protectedDacl: true })));
+	// Take the identity from the same probe that later reads owners and DACLs
+	// back, so enforcement never compares two different identity sources. The
+	// DACLs are not validated yet: this boundary is about to rewrite them.
+	const snapshot = windowsAclProbe(boundary.map(path => ({ path, kind: "directory" })));
+	const identity = { user: snapshot.user, localAdministrator: snapshot.localAdministrator };
+	for (const entry of snapshot.entries) validatePrivateWindowsOwner(entry.owner, identity.user);
+	// #3676: rewriting an inheritable DACL makes Windows re-propagate it through every descendant
+	// (the whole Git common directory), which times out on large repositories. A DACL this probe
+	// already read back as exactly private is the state enforcement would write, so it is kept.
+	for (const entry of snapshot.entries) {
+		try { validatePrivateWindowsDacl(entry.dacl, identity.user, true, identity.localAdministrator); continue; } catch { /* Not private yet: enforce it below. */ }
+		enforcePrivateWindowsDacl(boundary[entry.index]!, identity);
 	}
-	for (const path of boundary) assertPrivateWindowsDacl(path, "directory", true, identity);
+	return identity;
 }
 
 // A hostname or a repository-local nonce cannot prove that a PID is local.
@@ -311,8 +355,7 @@ function checkedCandidateOwnerParent(commonDir: string, platform: NodeJS.Platfor
 	const parent = join(commonDir, "gentle-ai", "candidate-views");
 	if (platform === "win32") {
 		directory(parent, false, platform);
-		const windowsIdentity = testingWindowsAclAuthority === undefined ? windowsAclIdentity() : undefined;
-		privateWindowsCandidateOwnerBoundary(commonDir, false, windowsIdentity);
+		const windowsIdentity = privateWindowsCandidateOwnerBoundary(commonDir);
 		return { parent, windowsIdentity };
 	}
 	directory(parent, true, platform, true);
@@ -342,7 +385,7 @@ function regular(path: string, privateMode = false, platform: NodeJS.Platform = 
 	const uid = process.getuid?.();
 	if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || !samePath(realpathSync(path), path, platform) || stat.size > 16384n ||
 		(privateMode && platform !== "win32" && (uid === undefined || stat.uid !== BigInt(uid) || (stat.mode & 0o777n) !== 0o600n))) throw new Error("Unsafe candidate owner file");
-	if (privateMode && platform === "win32") privateWindowsDacl(path, "file", false, false, windowsIdentity);
+	if (privateMode && platform === "win32") privateWindowsDacl(path, "file", false, windowsIdentity);
 	return `${stat.dev}:${stat.ino}`;
 }
 
@@ -420,19 +463,29 @@ function dead(owner: CandidateViewOwner): boolean {
 	});
 }
 
-function registration(root: string, commonDir: string, git: Git, platform: NodeJS.Platform = process.platform): string {
-	const rows = git(["worktree", "list", "--porcelain", "-z"]).split("\0\0");
-	const matching = rows.filter((row) => {
-		const worktree = row.split("\0")[0];
-		return worktree !== undefined && worktree.startsWith("worktree ") && samePath(worktree.slice(9), root, platform);
-	});
-	if (matching.length !== 1 || matching[0]!.split("\0").some((field) => /^(locked|prunable)( |$)/.test(field))) throw new Error("Candidate registration is ambiguous");
+function registeredRows(root: string, git: Git, platform: NodeJS.Platform): string[][] {
+	return git(["worktree", "list", "--porcelain", "-z"]).split("\0\0").map((row) => row.split("\0").filter(Boolean))
+		.filter((fields) => fields[0]?.startsWith("worktree ") === true && samePath(fields[0].slice(9), root, platform));
+}
+
+// The admin directory a legacy (worktree-backed) candidate view's `.git` file names; it must sit
+// directly under the common directory's worktrees.
+function legacyAdmin(root: string, commonDir: string, platform: NodeJS.Platform): string {
 	const gitFile = join(root, ".git");
 	regular(gitFile);
 	const pointer = readFileSync(gitFile, "utf8");
 	if (!pointer.startsWith("gitdir: ") || !pointer.endsWith("\n")) throw new Error("Unsafe candidate Git pointer");
 	const admin = pointer.slice(8, -1);
 	if (!samePath(dirname(admin), join(commonDir, "worktrees"), platform)) throw new Error("Candidate admin escaped common directory");
+	return admin;
+}
+
+function registration(root: string, commonDir: string, git: Git, platform: NodeJS.Platform = process.platform): string {
+	const matching = registeredRows(root, git, platform);
+	if (matching.length !== 1 || matching[0]!.some((field) => /^(locked|prunable)( |$)/.test(field))) throw new Error("Candidate registration is ambiguous");
+	const gitFile = join(root, ".git");
+	const admin = legacyAdmin(root, commonDir, platform);
+	const pointer = readFileSync(gitFile, "utf8");
 	directory(join(commonDir, "worktrees"));
 	directory(admin);
 	regular(join(admin, "gitdir"));
@@ -440,7 +493,20 @@ function registration(root: string, commonDir: string, git: Git, platform: NodeJ
 	const gitdir = readFileSync(join(admin, "gitdir"), "utf8");
 	if (!gitdir.endsWith("\n") || !samePath(gitdir.slice(0, -1), gitFile, platform) ||
 		!samePath(resolve(admin, readFileSync(join(admin, "commondir"), "utf8").trim()), commonDir, platform)) throw new Error("Candidate Git backlinks changed");
-	return matching[0]! + pointer;
+	return matching[0]!.join("\0") + pointer;
+}
+
+// A current view is an isolated clone (its own `.git` directory), removed as a directory; its live owner also
+// removes it once its Git metadata is gone, an orphan sweep never does. A view from an older version is a linked
+// worktree: removed through Git while registered, and as a plain directory once its registration vanished (#3374).
+function removedByGit(root: string, commonDir: string, git: Git, orphan: boolean, platform: NodeJS.Platform): boolean {
+	directory(root);
+	const metadata = lstatSync(join(root, ".git"), { throwIfNoEntry: orphan });
+	if (metadata === undefined || (metadata.isDirectory() && !metadata.isSymbolicLink())) return false;
+	const admin = legacyAdmin(root, commonDir, platform);
+	if (registeredRows(root, git, platform).length > 0) return true;
+	if (lstatSync(admin, { throwIfNoEntry: false }) !== undefined) throw new Error("Candidate registration is ambiguous");
+	return false;
 }
 
 export function removeCandidateOwner(owner: CandidateViewOwner, git: Git, makeWritable: (root: string) => void, orphan = false, platform: NodeJS.Platform = process.platform): void {
@@ -463,23 +529,22 @@ export function removeCandidateOwner(owner: CandidateViewOwner, git: Git, makeWr
 	};
 	try {
 		checkOwner();
+		const byGit = removedByGit(root, commonDir, git, orphan, platform);
 		const identity = [directory(parent, true, platform), directory(root), regular(markerPath(root), true, platform)];
-		const registered = registration(root, commonDir, git, platform);
+		const registered = byGit ? registration(root, commonDir, git, platform) : undefined;
 		checkOwner();
 		checkLock();
 		makeWritable(root);
 		// Git and chmod are race boundaries: repeat path, owner, lock, and exact
-		// registration proofs immediately before asking Git to remove this root.
-		if (registration(root, commonDir, git, platform) !== registered ||
+		// registration proofs immediately before removing this root.
+		if ((byGit && registration(root, commonDir, git, platform) !== registered) ||
 			JSON.stringify([directory(parent, true, platform), directory(root), regular(markerPath(root), true, platform)]) !== JSON.stringify(identity)) throw new Error("Candidate cleanup identity changed");
 		checkOwner();
 		checkLock();
-		git(["worktree", "remove", "--force", root]);
-		// Git failure or incomplete removal must never trigger recursive rm.
-		if (lstatSync(root, { throwIfNoEntry: false }) || git(["worktree", "list", "--porcelain", "-z"]).split("\0\0").some((row) => {
-			const worktree = row.split("\0")[0];
-			return worktree !== undefined && worktree.startsWith("worktree ") && samePath(worktree.slice(9), root, platform);
-		})) throw new Error("Candidate removal is incomplete");
+		// A registered worktree is removed by Git only: its failure never triggers recursive rm.
+		if (byGit) git(["worktree", "remove", "--force", root]);
+		else rmSync(root, { recursive: true });
+		if (lstatSync(root, { throwIfNoEntry: false }) || (byGit && registeredRows(root, git, platform).length > 0)) throw new Error("Candidate removal is incomplete");
 		checkOwner();
 		checkLock();
 		unlinkSync(markerPath(root));
