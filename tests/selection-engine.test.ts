@@ -10,7 +10,7 @@ import { withPromptHint } from "../lib/shell-prompt.ts";
 
 function resolveFakeCursors(rows: string[], hardware = false): string[] {
 	const host = TuiMainScreen.prototype as unknown as { resolveFakeCursors(rows: string[]): string[] };
-	return host.resolveFakeCursors.call({ showHardwareCursor: hardware }, rows);
+	return host.resolveFakeCursors.call({ __proto__: host, showHardwareCursor: hardware }, rows);
 }
 
 // Native selection engine tests: drive a real CustomEditor through the

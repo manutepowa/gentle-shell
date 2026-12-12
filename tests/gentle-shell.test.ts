@@ -2218,7 +2218,7 @@ function reverseColumns(row: string): number[] {
 	let column = 0;
 	const selected: number[] = [];
 	const host = TuiMainScreen.prototype as unknown as { resolveFakeCursors(rows: string[]): string[] };
-	row = host.resolveFakeCursors.call({ showHardwareCursor: false }, [row])[0]!;
+	row = host.resolveFakeCursors.call({ __proto__: host, showHardwareCursor: false }, [row])[0]!;
 	const tokens = row.match(/\x1b\[[0-9;]*m|\x1b_pi:c\x07|[^\x1b]/g) ?? [];
 	assert.equal(tokens.join(""), row);
 	for (const token of tokens) {
