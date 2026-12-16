@@ -288,7 +288,7 @@ export class QuestionnaireView extends Container implements Focusable {
 			}
 		}
 
-		if (this.matches(data, "tui.select.confirm")) {
+		if (data !== "\n" && this.matches(data, "tui.select.confirm")) {
 			this.commit();
 		}
 	}

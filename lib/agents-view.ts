@@ -1,6 +1,6 @@
 import { Key, matchesKey, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { measureAgentsViewLayout, type AgentsViewLayout } from "./agents-view-layout.ts";
-import { scrollDelta, scrollKeys } from "./scroll-keymaps.ts";
+import { isPanelEnter, scrollDelta, scrollKeys } from "./scroll-keymaps.ts";
 import { HOVER_ROLE, paintHoverable } from "./shell-hover.ts";
 import { emptyThread, isFinished, TASK_STATUS, type TaskRecord, type TaskStore, type TaskThread, type ThreadItem } from "./agents-protocol.ts";
 import { renderThreadItem, type AgentsThreadTheme } from "./agents-thread-view.ts";
@@ -334,7 +334,7 @@ export class AgentsView {
 			this.setNarrowView(this.narrowView === "list" ? "details" : "list");
 			return;
 		}
-		if ((data === "\t" || matchesKey(data, Key.enter)) && this.isNarrow()) {
+		if ((data === "\t" || isPanelEnter(data, this.narrowView === "details")) && this.isNarrow()) {
 			if (this.narrowView === "details") this.back();
 			else this.activate();
 			return;
@@ -358,7 +358,7 @@ export class AgentsView {
 			this.deps.requestRender();
 		} else if (data === "a" && this.deps.sessionId !== undefined) this.toggleScope();
 		else if ((data === "s" || data === "c") && task && this.canCancel(task)) this.deps.onCancel(task);
-		else if ((data === "o" || matchesKey(data, Key.enter)) && task && this.canOpen(task)) this.deps.onOpen(task);
+		else if ((data === "o" || isPanelEnter(data)) && task && this.canOpen(task)) this.deps.onOpen(task);
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {

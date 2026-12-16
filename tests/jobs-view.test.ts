@@ -554,7 +554,14 @@ test("Jobs pages only overflowing details and resolves each direction independen
 	narrow.interaction.handleInput("\x1bn");
 	assert.deepEqual(narrow.screen(50), list);
 	narrow.interaction.handleInput("\r");
-	assert.notDeepEqual(narrow.screen(50), list);
+	const details = narrow.screen(50);
+	assert.notDeepEqual(details, list);
+	narrow.interaction.handleInput("\n");
+	assert.deepEqual(narrow.screen(50), details);
+	narrow.interaction.handleInput("\r");
+	assert.deepEqual(narrow.screen(50), list);
+	narrow.interaction.handleInput("\n");
+	assert.deepEqual(narrow.screen(50), details);
 });
 
 test("Ctrl+J pages the details down and Ctrl+K pages them up when they do not fit", () => {

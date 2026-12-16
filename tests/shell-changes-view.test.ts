@@ -438,6 +438,32 @@ test("accordion refresh preserves expanded roots and selected file; left returns
 	assert.match(component.render(100).join("\n"), /No dirty worktrees/);
 });
 
+for (const mode of ["flat", "worktree"]) {
+	test(`${mode} Changes never opens the file on retired Ctrl+J`, async (t) => {
+		const bindings = getKeybindings();
+		const previous = bindings.getUserBindings();
+		t.after(() => bindings.setUserBindings(previous));
+		bindings.setUserBindings({ "tui.altScreen.halfPageDown": "shift+alt+j" });
+		let opened = 0;
+		const onOpen = () => { opened++; };
+		const loadDiff = async () => "+line\n".repeat(40);
+		const component = mode === "flat" ? view({ onOpen, loadDiff }).view : new WorktreeChangesView([
+			{ root: "/repo", branch: "main", model: changesModel([file("a", 1, 0), file("b", 1, 0)]) },
+		], { theme: plainTheme, rows: 12, loadDiff, onOpen, onClose() {}, onRefresh() {}, requestRender() {} });
+		if (mode === "worktree") {
+			component.handleInput(" ");
+			component.handleInput("j");
+		}
+		await settle();
+		const first = component.render(100);
+		component.handleInput("\n");
+		assert.equal(opened, 0);
+		assert.deepEqual(component.render(100), first);
+		component.handleInput("\r");
+		assert.equal(opened, 1);
+	});
+}
+
 test("accordion selection scrolls flattened rows and diff scrolling does not open the editor", async (t) => {
 	let opened = 0;
 	const component = new WorktreeChangesView([{ root: "/long/root", branch: "main", model: changesModel(Array.from({ length: 20 }, (_, index) => file(`file-${String(index).padStart(2, "0")}.ts`, 1, 0))) }], {

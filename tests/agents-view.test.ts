@@ -286,7 +286,16 @@ test("Agents halves the visible thread page without changing tasks", (t) => {
 	assert.equal(stripAnsi(view.render(160)[2]), first[4]);
 	view.handleInput("\x1b[107;4u");
 	assert.equal(stripAnsi(view.render(160)[2]), first[2]);
+	view.handleInput("\n");
+	assert.deepEqual(view.render(160).map(stripAnsi), first);
 	assert.deepEqual(events, []);
+	view.handleInput("\r");
+	assert.deepEqual(events, ["open:a"]);
+	view.render(40);
+	view.handleInput("\r");
+	const details = view.render(40);
+	view.handleInput("\n");
+	assert.deepEqual(view.render(40), details);
 });
 
 test("AgentsView keys move the selection, scroll, follow, cancel, open, and close", () => {

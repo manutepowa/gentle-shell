@@ -1,6 +1,6 @@
 import { Key, matchesKey, truncateToWidth, visibleWidth, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { sanitizeTerminalText } from "./terminal-theme.ts";
-import { scrollDelta, scrollKeys } from "./scroll-keymaps.ts";
+import { isPanelEnter, scrollDelta, scrollKeys } from "./scroll-keymaps.ts";
 import { basename, posix } from "node:path";
 import { CHANGE_STATUS, DIFF_TOO_LARGE, changesSummary, type ChangedFile, type ChangesModel, type WorktreeChanges } from "./shell-changes.ts";
 import { paintHoverable } from "./shell-hover.ts";
@@ -268,7 +268,7 @@ export class WorktreeChangesView {
 			// Only files have a diff: j/k walk every file, crossing groups.
 			if (data === "j" || matchesKey(data, Key.down)) this.stepFile(1);
 			else if (data === "k" || matchesKey(data, Key.up)) this.stepFile(-1);
-			else if (row?.file && (data === "o" || matchesKey(data, Key.enter))) return this.deps.onOpen(row.tree.root, row.file);
+			else if (row?.file && (data === "o" || isPanelEnter(data))) return this.deps.onOpen(row.tree.root, row.file);
 			else return;
 			this.deps.requestRender();
 			return;
@@ -278,10 +278,10 @@ export class WorktreeChangesView {
 		else if (row && (matchesKey(data, Key.left) || matchesKey(data, Key.backspace))) {
 			if (row.file) this.selected = rows.findIndex((item) => item.tree.root === row.tree.root && !item.file);
 			else this.expanded.delete(row.tree.root);
-		} else if (row && !row.file && (matchesKey(data, Key.enter) || data === " " || matchesKey(data, Key.right))) {
+		} else if (row && !row.file && (isPanelEnter(data) || data === " " || matchesKey(data, Key.right))) {
 			if (this.expanded.has(row.tree.root)) this.expanded.delete(row.tree.root);
 			else this.expanded.add(row.tree.root);
-		} else if (row?.file && (data === "o" || matchesKey(data, Key.enter))) this.deps.onOpen(row.tree.root, row.file);
+		} else if (row?.file && (data === "o" || isPanelEnter(data))) this.deps.onOpen(row.tree.root, row.file);
 		this.ensureSelectedVisible();
 		this.ensurePreview();
 		this.deps.requestRender();
@@ -507,7 +507,7 @@ export class ChangesView {
 		if (data === "j" || matchesKey(data, Key.down)) this.select(this.selected + 1);
 		else if (data === "k" || matchesKey(data, Key.up)) this.select(this.selected - 1);
 		else if (delta) this.scrollBy(delta);
-		else if (data === "o" || matchesKey(data, Key.enter)) {
+		else if (data === "o" || isPanelEnter(data)) {
 			const file = this.model.files[this.selected];
 			if (file) this.deps.onOpen(file);
 		}

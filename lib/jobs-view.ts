@@ -5,7 +5,7 @@
 
 import { Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import type { JobRecord } from "./background-jobs.ts";
-import { scrollDelta, scrollKeys } from "./scroll-keymaps.ts";
+import { isPanelEnter, scrollDelta, scrollKeys } from "./scroll-keymaps.ts";
 import { formatJobDuration, JOB_GLYPH, jobOutcome } from "./background-jobs-tools.ts";
 import { measureAgentsViewLayout, type AgentsViewMode } from "./agents-view-layout.ts";
 import { highlightJobsCommand } from "./jobs-command-highlight.ts";
@@ -151,7 +151,7 @@ export class JobsView {
 		else if (matchesKey(data, Key.escape)) {
 			if (this.details) this.details = false;
 			else this.close();
-		} else if (data === "\t" || matchesKey(data, Key.enter)) this.details = !this.details;
+		} else if (data === "\t" || isPanelEnter(data, this.detailOverflows())) this.details = !this.details;
 		else if (data === "j" || matchesKey(data, Key.down)) this.selectedId = jobs[Math.min(jobs.length - 1, index + 1)]?.id;
 		else if (data === "k" || matchesKey(data, Key.up)) this.selectedId = jobs[Math.max(0, index - 1)]?.id;
 		else if (data === "s") {

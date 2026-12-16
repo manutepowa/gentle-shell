@@ -352,6 +352,30 @@ test("long option preview height is bounded to terminal rows in side-by-side mod
 	assert.match(text, /\[1–/);
 });
 
+for (const [label, preview, bound] of [
+	["short", "short", true],
+	["overflowing", "line\n".repeat(80), true],
+	["short with legacy keys", "short", false],
+] as const) {
+	test(`Ctrl+J cannot submit the preview (${label}), but Enter can`, () => {
+		const keys = new KeybindingsManager(TUI_KEYBINDINGS, bound ? { "tui.altScreen.halfPageDown": "shift+alt+j" } : {});
+		const { view, completed } = viewWithResult(single(preview), keys);
+		const first = render(view);
+		view.handleInput("\n");
+		assert.deepEqual(completed, []);
+		assert.equal(render(view), first);
+		view.handleInput("\r");
+		assert.equal(completed.length, 1);
+	});
+}
+
+test("the free-text editor still receives LF when half-page down is bound", () => {
+	const keys = new KeybindingsManager(TUI_KEYBINDINGS, { "tui.altScreen.halfPageDown": "shift+alt+j" });
+	const { view, completed } = viewWithResult(single(), keys);
+	for (const key of [KEY.down[0], KEY.down[0], "\r", "draft", "\n"]) view.handleInput(key);
+	assert.equal(completed[0]?.answers[0]?.answer, "draft");
+});
+
 test("preview half-pages use the injected keys and only capture overflowing previews", () => {
 	const keys = new KeybindingsManager(TUI_KEYBINDINGS, {
 		"tui.altScreen.halfPageDown": ["alt+n", "alt+m"], "tui.altScreen.halfPageUp": "alt+p",

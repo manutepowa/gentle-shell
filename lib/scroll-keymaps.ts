@@ -12,6 +12,11 @@ export function halfPageDelta(data: string, rows: number, keys = getKeybindings(
 	return 0;
 }
 
+/** Pi also matches bare LF (Ctrl+J) as Enter. Retiring a scroll key must not activate a panel action. */
+export function isPanelEnter(data: string, scrollable = true): boolean {
+	return (!scrollable || data !== "\n") && matchesKey(data, Key.enter);
+}
+
 /** Legacy Ctrl keys page a full screen only for directions Pi leaves unbound. */
 export function scrollDelta(data: string, rows: number, bindings?: KeybindingsManager): number {
 	const keys = bindings?.getKeys ? bindings : getKeybindings();
