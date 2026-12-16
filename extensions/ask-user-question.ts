@@ -327,13 +327,13 @@ export default function askUserQuestion(pi: ExtensionAPI): void {
 						onComplete: complete,
 						rows: () => tui?.terminal?.rows ?? 24,
 					});
-					// Native dock swap, never an overlay: the transcript stays scrollable
-					// while the questionnaire owns focus. No `overlay` option is passed.
+					// The dock wrapper owns focus until a pointer targets the view itself.
 					const container = createNativeFullscreenInteraction({
 						keyboardTarget: view,
 						requestRender: () => tui.requestRender(),
 						mouseObserver: view.createMouseObserver(() => tui.requestRender()),
 					});
+					Object.defineProperty(container, "capturesViewportInput", { get: () => view.capturesViewportInput });
 					// Gentle Shell Desktop answers a session outside Herdr app through the view's own completion.
 					publishQuestionnaireAnswerHandle(_toolCallId, params.questions, complete, () => completed);
 					container.addChild(new DynamicBorder((text: string) => theme.fg("accent", text)));

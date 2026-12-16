@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { TuiAltScreen, visibleWidth, type Terminal, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { getKeybindings, TuiAltScreen, visibleWidth, type Terminal, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { CHANGE_STATUS, DIFF_TOO_LARGE, changesModel, type ChangedFile } from "../lib/shell-changes.ts";
 import { WorktreeChangesView, ChangesView, colorDiff, type ChangesViewDeps } from "../lib/shell-changes-view.ts";
 import { stripAnsi } from "../lib/terminal-theme.ts";
@@ -438,7 +438,7 @@ test("accordion refresh preserves expanded roots and selected file; left returns
 	assert.match(component.render(100).join("\n"), /No dirty worktrees/);
 });
 
-test("accordion selection scrolls flattened rows and diff scrolling does not open the editor", async () => {
+test("accordion selection scrolls flattened rows and diff scrolling does not open the editor", async (t) => {
 	let opened = 0;
 	const component = new WorktreeChangesView([{ root: "/long/root", branch: "main", model: changesModel(Array.from({ length: 20 }, (_, index) => file(`file-${String(index).padStart(2, "0")}.ts`, 1, 0))) }], {
 		theme: plainTheme, rows: 8,
@@ -454,6 +454,20 @@ test("accordion selection scrolls flattened rows and diff scrolling does not ope
 	assert.match(component.render(100)[2], /\+line 4/, "a page is the diff rows below the path line");
 	component.handleInput("\x0b");
 	assert.match(component.render(100)[2], /\+line 0/);
+	const bindings = getKeybindings();
+	const previous = bindings.getUserBindings();
+	t.after(() => bindings.setUserBindings(previous));
+	bindings.setUserBindings({ "tui.altScreen.halfPageDown": "alt+n", "tui.altScreen.halfPageUp": "alt+p" });
+	for (const mode of ["files", "diff"]) {
+		if (mode === "diff") component.handleInput("F");
+		assert.match(component.render(120).at(-2)!, /alt\+n/);
+		component.handleInput("\x1bn");
+		assert.match(component.render(120)[2], /\+line 2/);
+		component.handleInput("\x0b");
+		assert.match(component.render(120)[2], /\+line 2/);
+		component.handleInput("\x1bp");
+		assert.match(component.render(120)[2], /\+line 0/);
+	}
 	assert.equal(opened, 0);
 	for (const width of [1, 8, 20, 40, 100]) {
 		for (const line of component.render(width)) assert.ok(visibleWidth(line) <= width);

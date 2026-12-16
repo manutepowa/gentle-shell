@@ -19,6 +19,7 @@ const theme: Theme = {
 };
 
 interface Renderable {
+	readonly capturesViewportInput?: boolean;
 	render(width: number): string[];
 	handleInput?(data: string): void;
 }
@@ -619,7 +620,7 @@ for (const multiSelect of [false, true]) {
 test("ask_user_question mounts exactly one active question and switches with Tab", async () => {
 	const { tool } = registerQuestionTool();
 	const questions = [
-		{ question: "First?", header: "First", options: [option("Alpha"), option("Beta")] },
+		{ question: "First?", header: "First", options: [{ ...option("Alpha"), preview: "line\n".repeat(65) }, option("Beta")] },
 		{ question: "Second?", header: "Second", options: [option("Gamma"), option("Delta")] },
 	];
 	let component: Renderable | undefined;
@@ -634,6 +635,7 @@ test("ask_user_question mounts exactly one active question and switches with Tab
 
 	assert.ok(component, "the tool mounts the questionnaire component");
 	const first = component!.render(100).join("\n");
+	assert.equal(component.capturesViewportInput, true);
 	assert.match(first, /\[1\/2\]/);
 	assert.match(first, /▸ First/);
 	assert.match(first, /❯ Alpha/);
@@ -642,6 +644,7 @@ test("ask_user_question mounts exactly one active question and switches with Tab
 
 	component!.handleInput?.("\t");
 	const second = component!.render(100).join("\n");
+	assert.equal(component.capturesViewportInput, false);
 	assert.match(second, /\[2\/2\]/);
 	assert.match(second, /▸ Second/);
 	assert.match(second, /❯ Gamma/);

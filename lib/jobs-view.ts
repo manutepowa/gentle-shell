@@ -5,6 +5,7 @@
 
 import { Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import type { JobRecord } from "./background-jobs.ts";
+import { scrollDelta, scrollKeys } from "./scroll-keymaps.ts";
 import { formatJobDuration, JOB_GLYPH, jobOutcome } from "./background-jobs-tools.ts";
 import { measureAgentsViewLayout, type AgentsViewMode } from "./agents-view-layout.ts";
 import { highlightJobsCommand } from "./jobs-command-highlight.ts";
@@ -143,10 +144,10 @@ export class JobsView {
 		if (this.closed) return;
 		const jobs = this.orderedJobs();
 		const index = Math.max(0, jobs.findIndex((job) => job.id === this.selected(jobs)?.id));
-		const pageDown = matchesKey(data, Key.ctrl("j"));
+		const delta = this.detailOverflows() ? scrollDelta(data, this.detailSize!.rows) : 0;
 		if (data === "q") this.close();
 		// Ctrl+J is also a bare LF, which some terminals send for Enter: it pages only details that do not fit.
-		else if ((pageDown || matchesKey(data, Key.ctrl("k"))) && this.detailOverflows()) this.pageDetails(pageDown ? 1 : -1);
+		else if (delta) this.pageDetails(delta);
 		else if (matchesKey(data, Key.escape)) {
 			if (this.details) this.details = false;
 			else this.close();
@@ -252,9 +253,9 @@ export class JobsView {
 		return !!this.detailSize && this.detailSize.lines > this.detailSize.rows;
 	}
 
-	private pageDetails(direction: 1 | -1): void {
+	private pageDetails(delta: number): void {
 		const size = this.detailSize!;
-		this.detailScroll = Math.max(0, Math.min(size.lines - size.rows, this.detailScroll + direction * size.rows));
+		this.detailScroll = Math.max(0, Math.min(size.lines - size.rows, this.detailScroll + delta));
 	}
 
 	/** The command wrapped under its label, so no part of it is cut at the pane's edge. */
@@ -301,7 +302,7 @@ export class JobsView {
 	private keys(selected: JobRecord | undefined, narrow: boolean): Array<[string, string]> {
 		const keys: Array<[string, string]> = [["↑↓", "move"]];
 		if (narrow && selected) keys.push(["tab", this.details ? "list" : "details"]);
-		if (this.detailOverflows()) keys.push(["^J/^K", "page"]);
+		if (this.detailOverflows()) keys.push([scrollKeys(), "scroll"]);
 		if (selected?.status === "running") keys.push(["s", "Stop"]);
 		keys.push(["q", "close"]);
 		return keys;

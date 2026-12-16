@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { getKeybindings, visibleWidth } from "@earendil-works/pi-tui";
 import { ReviewConsentComponent } from "../lib/review-consent-component.ts";
 import { formatReviewConsentUi } from "../lib/review-consent-ui.ts";
 import { decodeReviewConsentV3 } from "../lib/review-integration-v2.ts";
@@ -38,6 +38,29 @@ function assertBounded(lines: string[], width: number, height: number): void {
 	assert.ok(lines.length <= height, `${width}x${height} must fit its terminal`);
 	for (const line of lines) assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
 }
+
+test("only overflowing read-only details capture native half-pages", (t) => {
+	const bindings = getKeybindings();
+	const previous = bindings.getUserBindings();
+	t.after(() => bindings.setUserBindings(previous));
+	bindings.setUserBindings({ "tui.altScreen.halfPageDown": "shift+alt+j", "tui.altScreen.halfPageUp": "shift+alt+k" });
+	const selected: number[] = [];
+	const component = createComponent(8, selected);
+	component.render(80);
+	assert.equal(component.capturesViewportInput, false);
+	component.handleInput("d");
+	const first = component.render(80);
+	assert.equal(component.capturesViewportInput, true);
+	assert.match(first.at(-1)!, /shift\+alt\+k/);
+	component.handleInput("\x1b[106;4u");
+	assert.equal(component.render(80)[1], first[4]);
+	component.handleInput("\x1b[107;4u");
+	assert.deepEqual(component.render(80), first);
+	component.handleInput("\r");
+	assert.deepEqual(selected, []);
+	component.handleInput("d");
+	assert.equal(component.capturesViewportInput, false);
+});
 
 test("primary consent is compact by default and opens exact details only with D", () => {
 	const base = consent().content;

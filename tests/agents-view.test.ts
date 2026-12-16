@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { getKeybindings, visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { emptyThread, TASK_EVENT, TASK_STATUS, TaskStore, type TaskRecord } from "../lib/agents-protocol.ts";
 import { renderThreadItem } from "../lib/agents-thread-view.ts";
 import { AgentsView, taskHeader } from "../lib/agents-view.ts";
@@ -269,6 +269,24 @@ test("AgentsView renders the frame with the task list and the selected thread's 
 	assert.match(plain[4], /line 5/);
 	assert.match(plain[6], /\[ Follow \].*\[ Open session \].*\[Stop\]/);
 	assert.match(plain[7], /^╰─+╯$/);
+});
+
+test("Agents halves the visible thread page without changing tasks", (t) => {
+	const bindings = getKeybindings();
+	const previous = bindings.getUserBindings();
+	t.after(() => bindings.setUserBindings(previous));
+	bindings.setUserBindings({ "tui.altScreen.halfPageDown": "shift+alt+j", "tui.altScreen.halfPageUp": "shift+alt+k" });
+	const { store, view, events } = harness(8);
+	store.add(task("a"));
+	for (let i = 0; i < 20; i++) store.apply("a", { type: TASK_EVENT.TEXT, text: `row-${i}\n` }, 2000);
+	view.handleInput("\x1b[5~");
+	const first = view.render(160).map(stripAnsi);
+	assert.match(first.at(-2)!, /shift\+alt\+j/);
+	view.handleInput("\x1b[106;4u");
+	assert.equal(stripAnsi(view.render(160)[2]), first[4]);
+	view.handleInput("\x1b[107;4u");
+	assert.equal(stripAnsi(view.render(160)[2]), first[2]);
+	assert.deepEqual(events, []);
 });
 
 test("AgentsView keys move the selection, scroll, follow, cancel, open, and close", () => {

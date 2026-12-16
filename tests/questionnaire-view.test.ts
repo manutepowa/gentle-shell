@@ -352,6 +352,28 @@ test("long option preview height is bounded to terminal rows in side-by-side mod
 	assert.match(text, /\[1–/);
 });
 
+test("preview half-pages use the injected keys and only capture overflowing previews", () => {
+	const keys = new KeybindingsManager(TUI_KEYBINDINGS, {
+		"tui.altScreen.halfPageDown": ["alt+n", "alt+m"], "tui.altScreen.halfPageUp": "alt+p",
+	});
+	const preview = Array.from({ length: 65 }, (_, i) => `Preview line ${i}`).join("\n");
+	for (const width of [60, 100]) {
+		const { view, completed } = viewWithResult(single(preview), keys);
+		const first = render(view, width);
+		assert.equal(view.capturesViewportInput, true);
+		assert.match(first, /alt\+n/);
+		view.handleInput("\x1bm");
+		const rows = first.match(/Preview line \d+/g)!;
+		assert.equal(render(view, width).match(/Preview line \d+/)?.[0], rows[Math.floor(rows.length / 2)]);
+		view.handleInput("\x1bp");
+		assert.equal(render(view, width), first);
+		view.handleInput(KEY.down[0]);
+		render(view, width);
+		assert.equal(view.capturesViewportInput, false);
+		assert.deepEqual(completed, []);
+	}
+});
+
 test("scrolling with pageDown/pageUp moves the visible preview slice (#1340)", () => {
 	const longPreview = Array.from({ length: 65 }, (_, i) => `Preview line ${i + 1}`).join("\n");
 	const { view } = viewWithResult(single(longPreview));

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { TuiAltScreen, visibleWidth, type Terminal, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { getKeybindings, TuiAltScreen, visibleWidth, type Terminal, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { loadThemeFromPath } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
 import type { JobRecord } from "../lib/background-jobs.ts";
 import { JobsView, type JobsViewDeps } from "../lib/jobs-view.ts";
@@ -533,6 +533,28 @@ test("command colors are reused across running refreshes and resizes, then refre
 		assert.ok(!themed.includes("\x1b[31m"));
 		assert.deepEqual(calls, ["printf", "echo", "echo"]);
 	} finally { h.view.dispose(); }
+});
+
+test("Jobs pages only overflowing details and resolves each direction independently", (t) => {
+	const bindings = getKeybindings();
+	const previous = bindings.getUserBindings();
+	t.after(() => bindings.setUserBindings(previous));
+	bindings.setUserBindings({ "tui.altScreen.halfPageDown": "alt+n" });
+	const h = harness([job({ id: "build", command: longCommand })], 12);
+	const first = detailColumn(h.screen(100));
+	assert.match(h.screen(100).at(-2)!, /alt\+n/);
+	h.interaction.handleInput("\x1b[106;5u");
+	assert.deepEqual(detailColumn(h.screen(100)), first);
+	h.interaction.handleInput("\x1bn");
+	assert.equal(detailColumn(h.screen(100))[0], first[Math.floor(first.length / 2)]);
+	h.interaction.handleInput("\x0b");
+	assert.deepEqual(detailColumn(h.screen(100)), first);
+	const narrow = harness([job({ id: "build", command: longCommand })], 12);
+	const list = narrow.screen(50);
+	narrow.interaction.handleInput("\x1bn");
+	assert.deepEqual(narrow.screen(50), list);
+	narrow.interaction.handleInput("\r");
+	assert.notDeepEqual(narrow.screen(50), list);
 });
 
 test("Ctrl+J pages the details down and Ctrl+K pages them up when they do not fit", () => {

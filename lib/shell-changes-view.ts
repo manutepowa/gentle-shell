@@ -1,5 +1,6 @@
 import { Key, matchesKey, truncateToWidth, visibleWidth, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { sanitizeTerminalText } from "./terminal-theme.ts";
+import { scrollDelta, scrollKeys } from "./scroll-keymaps.ts";
 import { basename, posix } from "node:path";
 import { CHANGE_STATUS, DIFF_TOO_LARGE, changesSummary, type ChangedFile, type ChangesModel, type WorktreeChanges } from "./shell-changes.ts";
 import { paintHoverable } from "./shell-hover.ts";
@@ -43,9 +44,9 @@ const CHROME_ROWS = 3;
 const MIN_BODY_ROWS = 1;
 const EMPTY_DIFF = "no diff for this file";
 const CLEAN_TREE = "working tree is clean";
-const KEYS = [
+const diffKeys = () => [
 	["j/k", "file"],
-	["ctrl+j/k", "scroll"],
+	[scrollKeys(), "scroll"],
 	["o", "open in editor"],
 	["esc", "close"],
 ] as const;
@@ -258,8 +259,9 @@ export class WorktreeChangesView {
 		if (data === "F") return this.setDiffOnly(!this.diffOnly);
 		const rows = this.visibleRows();
 		const row = rows[this.selected];
-		if (matchesKey(data, Key.pageDown) || matchesKey(data, Key.pageUp) || matchesKey(data, Key.ctrl("j")) || matchesKey(data, Key.ctrl("k"))) {
-			if (row?.file) this.previews.get(rowKey(row))?.view.handleInput(data);
+		const delta = scrollDelta(data, diffRows(this.bodyRows()));
+		if (delta) {
+			if (row?.file && this.previews.get(rowKey(row))?.view.scrollDiffBy(delta)) this.deps.requestRender();
 			return;
 		}
 		if (this.diffOnly) {
@@ -359,9 +361,10 @@ export class WorktreeChangesView {
 				: paintHoverable(theme, `${this.expanded.has(row.tree.root) ? "▾" : "▸"} ${displayText(row.tree.branch ?? "detached")} · ${displayText(basename(row.tree.root))}`, hovered, idleRole);
 			return `${marker} ${text}`;
 		};
+		const scroll = scrollKeys();
 		const keys = theme.fg(ROLE.KEY_TEXT, this.diffOnly
-			? "j/k file   ctrl+j/k scroll   o open   r refresh   F files   esc files"
-			: "j/k select   enter toggle/open   ← fold   ctrl+j/k scroll   r refresh   F diff only   esc close");
+			? `j/k file   ${scroll} scroll   o open   r refresh   F files   esc files`
+			: `j/k select   enter toggle/open   ← fold   ${scroll} scroll   r refresh   F diff only   esc close`);
 		this.pointerLayout = pointerLayout(width, height, this.diffOnly);
 		return renderPanes(width, height, theme, `✎ Changes · ${this.trees.length} worktrees`, leftLine, preview, keys, selected?.file, this.diffOnly);
 	}
@@ -500,10 +503,10 @@ export class ChangesView {
 		}
 		// ctrl+j arrives as a bare line feed, which pi also reads as enter, so
 		// the scroll keys are checked before the open key; a real Enter is CR.
+		const delta = scrollDelta(data, diffRows(this.bodyRows()));
 		if (data === "j" || matchesKey(data, Key.down)) this.select(this.selected + 1);
 		else if (data === "k" || matchesKey(data, Key.up)) this.select(this.selected - 1);
-		else if (matchesKey(data, Key.pageDown) || matchesKey(data, Key.ctrl("j"))) this.scrollBy(diffRows(this.bodyRows()));
-		else if (matchesKey(data, Key.pageUp) || matchesKey(data, Key.ctrl("k"))) this.scrollBy(-diffRows(this.bodyRows()));
+		else if (delta) this.scrollBy(delta);
 		else if (data === "o" || matchesKey(data, Key.enter)) {
 			const file = this.model.files[this.selected];
 			if (file) this.deps.onOpen(file);
@@ -558,7 +561,7 @@ export class ChangesView {
 		const theme = this.deps.theme;
 		const rows = this.bodyRows();
 		this.fileScroll = this.clampFileScroll(this.fileScroll, rows);
-		const keys = KEYS.map(([key, label]) => `${theme.fg(ROLE.KEY, key)} ${theme.fg(ROLE.KEY_TEXT, key === "esc" ? (this.deps.backLabel ?? label) : label)}`).join("   ");
+		const keys = diffKeys().map(([key, label]) => `${theme.fg(ROLE.KEY, key)} ${theme.fg(ROLE.KEY_TEXT, key === "esc" ? (this.deps.backLabel ?? label) : label)}`).join("   ");
 		this.pointerLayout = pointerLayout(width, rows);
 		return renderPanes(width, rows, theme, `✎ Changes · ${changesSummary(this.model)}`, (row) => this.fileLine(row), this.visibleDiff(rows), keys, this.model.files[this.selected]);
 	}

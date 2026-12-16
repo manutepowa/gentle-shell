@@ -2,8 +2,10 @@ import {
 	isKeyRelease,
 	matchesKey,
 	type KeybindingsManager,
+	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import { halfPageDelta, scrollKeys } from "./scroll-keymaps.ts";
 
 export interface ReviewConsentAction {
 	readonly label: string;
@@ -67,6 +69,10 @@ export class ReviewConsentComponent {
 		this.options = options;
 	}
 
+	get capturesViewportInput(): boolean {
+		return this.mode === "details" && this.contextHeight > 0 && this.details.length > this.contextHeight;
+	}
+
 	getActionOptions(): readonly string[] {
 		return this.options.content.actions.map((action, index) => `${index + 1}. ${action.label}\nEffect: ${action.effect}`);
 	}
@@ -91,6 +97,7 @@ export class ReviewConsentComponent {
 		}
 		if (this.matches(data, "tui.select.up") || matchesKey(data, "pageUp")) this.detailsScroll -= this.matches(data, "tui.select.up") ? 1 : this.step();
 		else if (this.matches(data, "tui.select.down") || matchesKey(data, "pageDown")) this.detailsScroll += this.matches(data, "tui.select.down") ? 1 : this.step();
+		else if (this.capturesViewportInput) this.detailsScroll += halfPageDelta(data, this.contextHeight, this.options.keybindings);
 		this.canConfirm = false;
 	}
 
@@ -137,10 +144,13 @@ export class ReviewConsentComponent {
 
 	private renderDetailsScreen(width: number, rows: number): string[] {
 		const title = wrapTextWithAnsi("Details (read-only)", width).map((line) => this.options.theme.fg("mdHeading", this.options.theme.bold(line)));
-		const footer = wrapTextWithAnsi("PgUp/PgDn · D return · Esc", width).map((line) => this.options.theme.fg("dim", line));
+		const keys = scrollKeys(this.options.keybindings, false);
+		const base = "PgUp/PgDn · D return · Esc";
+		const hint = keys ? `PgUp/PgDn · ${keys} · D return · Esc` : base;
+		const footer = wrapTextWithAnsi(visibleWidth(hint) <= width ? hint : base, width).map((line) => this.options.theme.fg("dim", line));
 		const height = rows - title.length - footer.length;
-		if (height < 1) return wrapTextWithAnsi("Details; resize; D return; Esc cancel.", width).slice(0, rows);
 		this.contextHeight = height;
+		if (height < 1) return wrapTextWithAnsi("Details; resize; D return; Esc cancel.", width).slice(0, rows);
 		this.detailsScroll = Math.max(0, Math.min(this.detailsScroll, Math.max(0, this.details.length - height)));
 		return [...title, ...this.renderDetails(height), ...footer];
 	}

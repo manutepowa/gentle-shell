@@ -2,7 +2,6 @@ import {
 	Container,
 	Input,
 	isKeyRelease,
-	Key,
 	matchesKey,
 	stripTerminalSequences,
 	Text,
@@ -12,6 +11,7 @@ import {
 	type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import { NativePointerScope } from "../native-pointer-region.ts";
+import { scrollDelta, scrollKeys } from "../scroll-keymaps.ts";
 import { paintHoverable } from "../shell-hover.ts";
 import { CUSTOM_ROW_LABEL, type QuestionData } from "./schema.ts";
 
@@ -148,9 +148,8 @@ class CustomTextEditor extends Container {
  * draft. This keeps the component's height bounded for one to four questions
  * so it fits the native dock area instead of overflowing the viewport.
  *
- * Native dock-swap component: it is a {@link Container}, never an overlay, so
- * the transcript stays scrollable while it is focused. Keyboard handling uses
- * the public Pi TUI input protocol (`matchesKey()` and the injected
+ * The native dock only captures viewport keys for a scrollable preview.
+ * Keyboard handling uses the public Pi TUI input protocol (`matchesKey()` and the injected
  * `KeybindingsManager`), matching how the shipped agent views read input.
  */
 export class QuestionnaireView extends Container implements Focusable {
@@ -202,6 +201,10 @@ export class QuestionnaireView extends Container implements Focusable {
 			(value) => this.submitCustom(value),
 			() => this.closeEditor(),
 		);
+	}
+
+	get capturesViewportInput(): boolean {
+		return this.previewScrollable && this.editingQuestion === undefined && !this.completed && !this.disposed;
 	}
 
 	/** Focusable: propagate focus so the free-text input gets the IME cursor. */
@@ -259,14 +262,12 @@ export class QuestionnaireView extends Container implements Focusable {
 			return;
 		}
 
-		if (matchesKey(data, Key.pageDown) || matchesKey(data, Key.ctrl("j"))) {
-			this.scrollPreview(this.previewPageSize());
-			return;
-		}
-
-		if (matchesKey(data, Key.pageUp) || matchesKey(data, Key.ctrl("k"))) {
-			this.scrollPreview(-this.previewPageSize());
-			return;
+		if (this.capturesViewportInput) {
+			const delta = scrollDelta(data, this.visiblePreviewRows, this.keybindings);
+			if (delta) {
+				this.scrollPreview(delta);
+				return;
+			}
 		}
 
 		if (this.matches(data, "tui.select.up")) {
@@ -569,7 +570,7 @@ export class QuestionnaireView extends Container implements Focusable {
 		const question = this.questions[this.focusedQuestion];
 		const parts = ["↑↓ move"];
 		if (question?.multiSelect) parts.push("space toggle");
-		if (this.previewScrollable) parts.push("pgup/pgdn scroll");
+		if (this.previewScrollable) parts.push(`pgup/pgdn scroll · ${scrollKeys(this.keybindings)}`);
 		parts.push("enter select", "tab switch", "esc cancel");
 		return this.theme.fg("dim", parts.join(" · "));
 	}
@@ -577,14 +578,6 @@ export class QuestionnaireView extends Container implements Focusable {
 	private terminalRows(): number {
 		const count = this.rows();
 		return typeof count === "number" && Number.isFinite(count) && count > 0 ? Math.floor(count) : 24;
-	}
-
-	private previewPageSize(): number {
-		if (this.visiblePreviewRows > 0) {
-			return this.visiblePreviewRows;
-		}
-		const available = Math.max(4, this.terminalRows() - 8);
-		return Math.max(1, available);
 	}
 
 	private scrollPreview(delta: number): void {

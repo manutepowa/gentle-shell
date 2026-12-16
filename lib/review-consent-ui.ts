@@ -109,6 +109,7 @@ export async function presentReviewConsentUi(
 						onCancel: () => { remote?.close(); done(undefined); },
 					});
 					return {
+						get capturesViewportInput() { return component.capturesViewportInput; },
 						getActionOptions: () => component.getActionOptions(),
 						render: (width) => component.render(width),
 						invalidate: () => component.invalidate(),

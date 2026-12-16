@@ -1,5 +1,6 @@
 import { Key, matchesKey, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { measureAgentsViewLayout, type AgentsViewLayout } from "./agents-view-layout.ts";
+import { scrollDelta, scrollKeys } from "./scroll-keymaps.ts";
 import { HOVER_ROLE, paintHoverable } from "./shell-hover.ts";
 import { emptyThread, isFinished, TASK_STATUS, type TaskRecord, type TaskStore, type TaskThread, type ThreadItem } from "./agents-protocol.ts";
 import { renderThreadItem, type AgentsThreadTheme } from "./agents-thread-view.ts";
@@ -81,9 +82,9 @@ const CLOSE_BUTTON = "[× Close]";
 // At the 60-cell split boundary these four controls fit before any hints.
 const STOP_BUTTON = "[Stop]";
 const SCOPE_BUTTON = "[Scope]";
-const KEYS = [
+const keys = () => [
 	["j/k", "task"],
-	["ctrl+j/k", "scroll"],
+	[scrollKeys(), "scroll"],
 	["f", "follow"],
 	["o", "open session"],
 	["esc", "back"],
@@ -346,12 +347,12 @@ export class AgentsView {
 			this.scrollBy(data === "j" || matchesKey(data, Key.down) ? 1 : -1);
 			return;
 		}
+		const delta = scrollDelta(data, this.pageRows());
 		if (data === "j" || matchesKey(data, Key.down)) this.select(index + 1, rows);
 		else if (data === "k" || matchesKey(data, Key.up)) this.select(index - 1, rows);
 		else if (matchesKey(data, Key.left) && selected?.kind === "heading") this.setExpanded(selected.group, false);
 		else if (matchesKey(data, Key.right) && selected?.kind === "heading") this.setExpanded(selected.group, true);
-		else if (matchesKey(data, Key.pageDown) || matchesKey(data, Key.ctrl("j"))) this.scrollBy(this.pageRows());
-		else if (matchesKey(data, Key.pageUp) || matchesKey(data, Key.ctrl("k"))) this.scrollBy(-this.pageRows());
+		else if (delta) this.scrollBy(delta);
 		else if (data === "f" && task) {
 			this.follow = true;
 			this.deps.requestRender();
@@ -475,7 +476,8 @@ export class AgentsView {
 		const details = narrow && task ? [["tab", this.narrowView === "list" ? "details" : "back"]] as const : [];
 		const stop = task && this.canCancel(task) ? [["s", "Stop selected"]] as const : [];
 		const scope = this.deps.sessionId === undefined ? [] : [["a", SCOPE_KEY[this.scope]]] as const;
-		return [...KEYS.slice(0, 1), ...details, ...KEYS.slice(1, 3), ...stop, ...scope, ...KEYS.slice(3)];
+		const hints = keys();
+		return [...hints.slice(0, 1), ...details, ...hints.slice(1, 3), ...stop, ...scope, ...hints.slice(3)];
 	}
 
 	// A new scope reads from the top: selection, list window, and thread reset.
