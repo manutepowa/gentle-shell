@@ -5,11 +5,13 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, afterEach, type TestContext } from "node:test";
-import { initTheme, type ExtensionAPI, type ExtensionContext, type SlashCommandInfo, type SourceInfo } from "@earendil-works/pi-coding-agent";
+import { initTheme, SessionManager, type ExtensionAPI, type ExtensionContext, type SlashCommandInfo, type SourceInfo } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, matchesKey, stripTerminalSequences as stripAnsi, TuiAltScreen, TuiMainScreen, VStack, visibleWidth, type Terminal, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import installGentleShell, { backgroundChangeRefreshesSettled, buildShellBarModel, createFooterStatusMemo, createActiveProfileReader, changesShortcut, devBinaryCard, extractQueuedText, fetchCodexUsage, fetchNanUsage, loadFileDiff, shellGitRunner, openInExternalEditor, usageShortcut, GentlePromptEditor } from "../extensions/gentle-shell.ts";
+import { beginDesktopProfileApply, endDesktopProfileApply } from "../lib/desktop-rpc-profiles.ts";
+import { createSessionProfileIntegration } from "../lib/session-profile-integration.ts";
 import { CODEX_USAGE_URL, NAN_QUOTA_URL, USAGE_SOURCE_EVENT, USAGE_SOURCE_SCHEMA } from "../lib/shell-usage.ts";
-import { bindSessionProfile, clearSessionProfileBinding, resetSessionProfileBindingsForTesting } from "../lib/session-profile-binding.ts";
+import { bindSessionProfile, clearSessionProfileBinding, readSessionProfileBinding, resetSessionProfileBindingsForTesting } from "../lib/session-profile-binding.ts";
 import { createVimEditorAdapter, isAuditedPiEditorVersion } from "../lib/vim-editor-adapter.ts";
 import { readFrozenInheritedProfile, resetFrozenInheritedProfilesForTesting } from "../lib/session-profile-freeze.ts";
 
@@ -20,7 +22,8 @@ isolateProcessConfigHome();
 afterEach(() => resetFrozenInheritedProfilesForTesting());
 import { buildCommandPaletteGroups } from "../lib/command-palette-catalog.ts";
 import { CHANGE_STATUS, DIFF_MAX_BYTES, DIFF_MAX_LINES, DIFF_TOO_LARGE } from "../lib/shell-changes.ts";
-import { isolateProcessConfigHome } from "./isolated-config-home.ts";
+import { isolateProcessConfigHome, keymapsConfigHome, removeIsolatedConfigHomes } from "./isolated-config-home.ts";
+after(removeIsolatedConfigHomes);
 import { sidebarPart, sidebarState, type SidebarRail } from "../lib/shell-sidebar.ts";
 import { installSidebar } from "../lib/shell-sidebar-layout.ts";
 import { renderTodoCard } from "../lib/shell-todo.ts";
@@ -6600,6 +6603,120 @@ test("GENTLE_PI_COMMANDS_KEY=off registers no command-palette shortcut", () => {
 	gentleShell(pi, { GENTLE_PI_COMMANDS_KEY: "off" });
 	assert.equal(shortcuts.has("alt+k"), false);
 	assert.ok(shortcuts.has("alt+g"), "the unrelated changes shortcut still registers");
+});
+
+/** The real prompt editor and the real profiles owner on one event bus and one persisted session. */
+function profileCyclePrompt(t: TestContext, env: NodeJS.ProcessEnv = {}, active?: string) {
+	const root = mkdtempSync(join(tmpdir(), "gentle-profile-cycle-"));
+	const store = join(process.env.GENTLE_PI_CONFIG_HOME!, "profiles.json");
+	writeFileSync(store, JSON.stringify({ kind: "gentle-pi.agent_model_profiles", version: 1, active, profiles: { alpha: {}, beta: {}, gamma: {} } }));
+	resetSessionProfileBindingsForTesting();
+	t.after(() => {
+		resetSessionProfileBindingsForTesting();
+		rmSync(store, { force: true });
+		rmSync(root, { recursive: true, force: true });
+	});
+	const manager = SessionManager.create(root, join(root, "sessions"));
+	manager.appendMessage({ role: "user", content: "profile cycle", timestamp: 1 });
+	createSessionProfileIntegration().start(manager, (type, data) => { manager.appendCustomEntry(type, data); }, { reason: "startup" });
+	const { pi, handlers, shortcuts } = fakePi();
+	createGentleAiExtension({ nativeReviewCli: null })({
+		on() {}, registerTool() {}, registerCommand() {}, events: pi.events,
+		setModel: async () => true, setThinkingLevel() {}, getThinkingLevel: () => "medium",
+	} as unknown as ExtensionAPI);
+	// The first reader freezes the startup profile: the shell and profile owner must see the same store.
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: process.env.GENTLE_PI_CONFIG_HOME, ...env });
+	const { ctx, ui } = fakeContext();
+	Object.assign(ctx, { cwd: root, sessionManager: Object.assign(manager, { getCwd: () => root }) });
+	const editor = installedPrompt(ctx, ui, handlers);
+	t.after(() => editor.dispose());
+	const notices = () => ui.notices.filter((notice) => /profile/i.test(notice));
+	const bound = () => readSessionProfileBinding(manager.getSessionId())?.name;
+	const settle = async (act: () => unknown) => {
+		const before = notices().length;
+		await act();
+		for (let turn = 0; turn < 100 && notices().length === before; turn++) await new Promise((resolve) => setTimeout(resolve, 5));
+		// The notice precedes the release of the apply gate.
+		await new Promise((resolve) => setTimeout(resolve, 5));
+		return bound();
+	};
+	const press = (data: string) => settle(() => editor.handleInput(data));
+	const shortcut = (key: string) => settle(() => shortcuts.get(key)!.handler(ctx));
+	return { editor, press, shortcut, shortcuts, bound, notices, pi, ctx, store };
+}
+
+test("alt+ñ and alt+shift+ñ cycle the session profile in panel order without changing the default", async (t) => {
+	const h = profileCyclePrompt(t);
+	const before = readFileSync(h.store, "utf8");
+	assert.equal(await h.press("\x1bñ"), "alpha", "a session without a profile starts at the first one");
+	assert.equal(await h.press("\x1b[241;3u"), "beta");
+	assert.equal(await h.press("\x1b[241::59;3u"), "gamma");
+	assert.equal(await h.press("\x1bñ"), "alpha", "next wraps");
+	assert.equal(await h.press("\x1bÑ"), "gamma", "previous wraps");
+	assert.equal(await h.press("\x1b[241:209:59;4u"), "beta");
+	assert.equal(await h.press("\x1b[241;4u"), "alpha");
+	assert.match(h.notices().at(-1)!, /bound profile "alpha" to this session/);
+	assert.equal(h.editor.getText(), "", "the chord types nothing");
+	assert.equal(readFileSync(h.store, "utf8"), before, "the default and the store are untouched");
+});
+
+test("previous on a session without a profile starts at the last one", async (t) => {
+	const h = profileCyclePrompt(t);
+	assert.equal(await h.press("\x1bÑ"), "gamma");
+});
+
+test("cycling starts from the default profile the session launches with", async (t) => {
+	const h = profileCyclePrompt(t, {}, "beta");
+	assert.equal(await h.press("\x1bñ"), "gamma");
+});
+
+test("plain text, pastes, releases and a running apply never cycle the profile", async (t) => {
+	const h = profileCyclePrompt(t);
+	for (const data of ["ñ", "Ñ", "\x1b[241;3:3u", "\x1b[200~\x1bñ\x1b[201~"]) h.editor.handleInput(data);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(h.bound(), undefined);
+	assert.match(h.editor.getText(), /^ñÑ/);
+	assert.equal(beginDesktopProfileApply(), true);
+	try {
+		assert.equal(await h.press("\x1bñ"), undefined);
+		assert.match(h.notices().at(-1)!, /another profile is being applied/);
+	} finally {
+		endDesktopProfileApply();
+	}
+});
+
+test("reassigned profile keys are ordinary Pi shortcuts, and disabled ones do nothing", async (t) => {
+	const home = keymapsConfigHome({ "profile.next": "alt+j", "profile.previous": null });
+	const h = profileCyclePrompt(t, { GENTLE_PI_CONFIG_HOME: home });
+	assert.ok(h.shortcuts.has("alt+j"));
+	for (const data of ["\x1bñ", "\x1bÑ", "\x1bj"]) h.editor.handleInput(data);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(h.bound(), undefined, "the prompt intercepts neither the replaced keys nor the new one");
+	assert.equal(await h.shortcut("alt+j"), "alpha");
+	const off = profileCyclePrompt(t, { GENTLE_PI_PROFILE_NEXT_KEY: "off" });
+	off.editor.handleInput("\x1bñ");
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(off.bound(), undefined);
+	assert.equal(off.shortcuts.has("off"), false);
+});
+
+test("a profile key Pi reserves is left to Pi's shortcut filter", async (t) => {
+	const h = profileCyclePrompt(t, { GENTLE_PI_PROFILE_NEXT_KEY: "ctrl+c" });
+	assert.ok(h.shortcuts.has("ctrl+c"), "Pi sees the registration and can refuse it");
+	h.editor.handleInput("\x03");
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(h.bound(), undefined);
+});
+
+test("a malformed or stale profile cycle event is ignored", async (t) => {
+	const h = profileCyclePrompt(t);
+	const stale = { hasUI: true, ui: h.ctx.ui, get sessionManager(): never { throw new Error("stale ctx"); } };
+	for (const payload of [undefined, null, "next", {}, { step: 1 }, { context: {}, step: 1 }, { context: h.ctx, step: 2 }, { context: h.ctx }, { context: stale, step: 1 }]) {
+		h.pi.events.emit("gentle:profile-cycle", payload);
+	}
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(h.bound(), undefined);
+	assert.deepEqual(h.notices(), []);
 });
 
 test("saved keymaps replace the shell shortcuts, bind palette commands, and the environment still wins", async () => {

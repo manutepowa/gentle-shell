@@ -179,6 +179,7 @@ import {
 	type DesktopProfileNote,
 	type DesktopProfilesService,
 } from "../lib/desktop-rpc-profiles.ts";
+import { PROFILE_CYCLE_EVENT } from "../lib/keymaps.ts";
 import {
 	DESKTOP_REVIEW_SERVICE_CHANNEL,
 	DESKTOP_REVIEW_SERVICE_SCHEMA,
@@ -7285,6 +7286,44 @@ async function loadProfilesStore(ctx: ExtensionContext): Promise<{ path: string;
 	return { path, file };
 }
 
+/** Accepts a cycle request only with a step of one and a live interactive context. */
+function profileCycleRequest(payload: unknown): { context: ExtensionContext; step: 1 | -1 } | undefined {
+	const { context, step } = (payload ?? {}) as Partial<{ context: ExtensionContext; step: unknown }>;
+	if (step !== 1 && step !== -1) return undefined;
+	try {
+		// A context made stale by a reload or session replacement throws on these reads.
+		if (context?.hasUI !== true || typeof context.ui?.notify !== "function" || typeof context.sessionManager?.getSessionId !== "function") return undefined;
+	} catch {
+		return undefined;
+	}
+	return { context, step };
+}
+
+/**
+ * Moves this session to the saved profile `step` places along the models
+ * screen's order, through the screen's own "Use in this session" action.
+ */
+async function cycleSessionProfile(ctx: ExtensionContext, live: LiveSession, step: 1 | -1): Promise<void> {
+	if (!beginDesktopProfileApply()) {
+		ctx.ui.notify("el Gentleman did not switch profiles: another profile is being applied. Try again when it finishes.", "warning");
+		return;
+	}
+	try {
+		const path = profilesFilePath(gentleAiConfigHome());
+		const read = readProfilesFileResult(path);
+		const names = read.status === "valid" ? Object.keys(read.file.profiles) : [];
+		if (read.status !== "valid" || names.length === 0) {
+			ctx.ui.notify("el Gentleman has no saved profiles to switch to. Open /gentle:profiles.", "warning");
+			return;
+		}
+		const current = names.indexOf(sessionLaunchProfile(ctx, sessionProfileAuthorityAvailable(ctx))?.name ?? "");
+		const index = current < 0 ? (step > 0 ? 0 : names.length - 1) : (current + step + names.length) % names.length;
+		await runProfilesPanelAction(ctx, live, path, read.file, { type: "use-session", name: names[index]! });
+	} finally {
+		endDesktopProfileApply();
+	}
+}
+
 /**
  * Runs the screen's own "Make default" or "Use in this session" action for
  * Gentle Desktop. The screen's UI is replaced by a recording adapter: notices
@@ -13908,6 +13947,16 @@ function createGentleAiExtensionForTesting(
 		handler: async (args, ctx) => {
 			await handleProfilesCommand(ctx, pi, typeof args === "string" ? args : "");
 		},
+	});
+
+	// Gentle Shell's profile keys reach the models screen's own action here.
+	pi.events?.on?.(PROFILE_CYCLE_EVENT, (payload: unknown) => {
+		const request = profileCycleRequest(payload);
+		if (!request) return;
+		const { context, step } = request;
+		void cycleSessionProfile(context, pi, step).catch((error: unknown) => {
+			if (isCommandContextActive(context)) context.ui.notify(`el Gentleman could not switch profiles: ${profilesErrorMessage(error)}`, "warning");
+		});
 	});
 
 	// Desktop's apply_profile reaches the screen's own apply through this

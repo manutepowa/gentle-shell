@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	assignKeymap, checkKeymap, commandKeymapId, commandKeymapIds, effectiveKey, keyFromInput, KEYMAP_ACTIONS,
-	keymapCommand, keymapSource, normalizeKeyId, readKeymaps, resetKeymap, writeKeymaps, type PiKeybindings,
+	keymapCommand, decodeEnyeChord, keymapSource, normalizeKeyId, readKeymaps, resetKeymap, writeKeymaps, type PiKeybindings,
 } from "../lib/keymaps.ts";
 
 // The keymap registry every Gentle shortcut reads: environment variable
@@ -14,6 +14,7 @@ import {
 const DEFAULTS: Record<string, string | undefined> = {
 	commands: "alt+k", changes: "alt+g", usage: "alt+u", preset: "alt+l", "agents.view": "alt+a",
 	"agents.stop": "alt+s", "agents.collapse": "ctrl+shift+a", "jobs.collapse": "ctrl+shift+j", "todo.collapse": "ctrl+shift+t", "stats.view": undefined,
+	"profile.next": "alt+ñ", "profile.previous": "alt+shift+ñ",
 };
 
 function scratch(): string {
@@ -99,5 +100,15 @@ test("keymaps.json round-trips atomically and a malformed file is reported, not 
 		}
 	} finally {
 		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("the non-ASCII profile chords decode from the legacy and extended sequences pi-tui ignores", () => {
+	const next = ["\x1bñ", "\x1b[241;3u", "\x1b[241::59;3u", "\x1b[241;67:2u", "\x1b[27;3;241~"];
+	const previous = ["\x1bÑ", "\x1b[241;4u", "\x1b[241:209:59;4u", "\x1b[27;4;209~", "\x1b[27;4;241~"];
+	for (const data of next) assert.equal(decodeEnyeChord(data), "alt+ñ", JSON.stringify(data));
+	for (const data of previous) assert.equal(decodeEnyeChord(data), "shift+alt+ñ", JSON.stringify(data));
+	for (const data of ["ñ", "Ñ", "alt+ñ", "\x1bj", "\x1b[241;3:3u", "\x1b[241u", "\x1b[241;7u", "\x1b[233;3u", "\x1b[200~\x1bñ\x1b[201~"]) {
+		assert.equal(decodeEnyeChord(data), undefined, JSON.stringify(data));
 	}
 });

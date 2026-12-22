@@ -16,6 +16,8 @@ export const KEYMAPS_FILE = "keymaps.json";
 const KEYMAPS_SCHEMA = 1;
 export const KEYMAP_RELOAD_NOTICE = "Run /reload to apply it.";
 const COMMAND_PREFIX = "command:";
+/** The prompt asks the profiles owner to move this session's profile by `step`. */
+export const PROFILE_CYCLE_EVENT = "gentle:profile-cycle";
 
 export interface KeymapAction {
 	id: string;
@@ -38,6 +40,8 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
 	{ id: "jobs.collapse", label: "Collapse the jobs card", env: "GENTLE_PI_JOBS_KEY", defaultKey: "ctrl+shift+j" },
 	{ id: "todo.collapse", label: "Collapse the todo list", env: "GENTLE_PI_TODO_KEY", defaultKey: "ctrl+shift+t" },
 	{ id: "stats.view", label: "Usage stats", env: "GENTLE_PI_STATS_VIEW_KEY", command: "gentle:stats" },
+	{ id: "profile.next", label: "Next session profile", env: "GENTLE_PI_PROFILE_NEXT_KEY", defaultKey: "alt+ñ" },
+	{ id: "profile.previous", label: "Previous session profile", env: "GENTLE_PI_PROFILE_PREVIOUS_KEY", defaultKey: "alt+shift+ñ" },
 ];
 
 // Pi refuses extension shortcuts on these editor-global keybindings
@@ -147,6 +151,24 @@ export function keyFromInput(data: string): { key: string } | { error: string } 
 	const modifiers = key.split("+").slice(0, -1);
 	if (modifiers.some((modifier) => modifier !== "shift") || /^f([1-9]|1[0-2])$/.test(key)) return { key };
 	return { error: `${key} is needed for typing. Use a combination with ctrl or alt, or f1-f12.` };
+}
+
+/**
+ * The ñ profile chord of one raw key press. pi-tui decodes no non-ASCII letter,
+ * so these two, and only these, are read here: legacy ESC + letter, CSI-u and
+ * xterm modifyOtherKeys.
+ */
+export function decodeEnyeChord(data: string): "alt+ñ" | "shift+alt+ñ" | undefined {
+	if (data.charCodeAt(0) !== 0x1b) return undefined;
+	if (data === "\x1bñ") return "alt+ñ";
+	if (data === "\x1bÑ") return "shift+alt+ñ";
+	// Kitty: codepoint[:shifted[:base]];modifier[:event][;text]u, where event 3 is a release.
+	const csiU = /^\x1b\[(209|241)(?::\d*){0,2};(\d+)(?::[12])?(?:;[\d:]+)?u$/.exec(data);
+	const wire = csiU?.[2] ?? /^\x1b\[27;(\d+);(?:209|241)~$/.exec(data)?.[1];
+	if (wire === undefined) return undefined;
+	// The wire modifier is 1 + shift(1) + alt(2); 64 and 128 are the Caps and Num Lock states.
+	const bits = (Number(wire) - 1) & ~192;
+	return bits === 2 ? "alt+ñ" : bits === 3 ? "shift+alt+ñ" : undefined;
 }
 
 function sameKey(left: string | undefined, right: string): boolean {

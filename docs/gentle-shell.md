@@ -244,6 +244,14 @@ Keys are saved in `keymaps.json` in the Gentle config home and **apply after `/r
 | Environment variables | A `GENTLE_PI_*_KEY` variable still wins; its row shows the variable and cannot be changed there. |
 | Unreadable `keymaps.json` | The default keys apply, startup warns once, and the file is never overwritten. |
 
+#### Cycle session profiles
+
+`alt+ñ` switches this session to the next saved model profile and `alt+shift+ñ` to the previous one, in the order of the `/gentle:profiles` tabs, wrapping at both ends. It is the screen's **Use in this session** action: the screen does not open and the default profile does not change. It moves from the profile this session launches with, including the default one; a session with no profile starts at the first (next) or last (previous) one.
+
+Change or disable the keys under **Keymaps**, or with `GENTLE_PI_PROFILE_NEXT_KEY` and `GENTLE_PI_PROFILE_PREVIOUS_KEY`.
+
+Pi cannot match `ñ`, so the Gentle prompt reads `alt+ñ` and `alt+shift+ñ` itself: they work only while that prompt has focus (not over an overlay or with another extension's editor), and Pi does not check them for conflicts. Any other key is an ordinary Pi shortcut, with Pi's reserved-key and conflict rules. No other `ñ` chord works, and **Keymaps** cannot capture one; `r` restores the default.
+
 To use `ctrl+p` like OpenCode, rebind Pi's `app.model.cycleForward` in `~/.pi/agent/keybindings.json` (Pi reserves that action, so an extension cannot take `ctrl+p` while it holds it) and set `GENTLE_PI_COMMANDS_KEY=ctrl+p`.
 
 Subscription usage shows in the bar after the cost, and `/gentle:usage` opens a panel with one row per window of every provider: the limit name, its meter, its percentage and, when that window reports one, its reset, all on one line. Codex, Claude and NaN all read the same way. In fullscreen mode, clicking the header's `usage` segment opens this same panel. The panel's own footer hints (`r refresh`, `esc close`) are clickable too, not just keyboard shortcuts, and hovering either one paints it in the shell's shared hover role while a refresh already in flight ignores a repeated click. The panel opens immediately: it draws whatever snapshots the store already holds and says `refreshing…` while the open refresh runs underneath it, repainting as answers land.

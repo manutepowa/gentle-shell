@@ -43,7 +43,7 @@ import type { GaugePaint } from "../lib/shell-gauge.ts";
 import { sourcePalettePreview } from "../lib/theme-customization.ts";
 import { applyVisualPreset, CHROME_SURFACE, DEFAULT_VISUAL_SETTINGS, DENSITY, HEADER_PLACEMENT, STATUS_PLACEMENT, VISUAL_PRESET, VISUAL_SECTION_KEYS, resolveVisualSettings, visualPresetOf, writeVisualSettings, type VisualPreset } from "../lib/visual-customization-policy.ts";
 import { BANNER_COLORS, DEFAULT_BANNER_CONFIG, readBannerConfig, readBannerConfigForEdit, writeBannerConfig } from "./startup-banner.ts";
-import { commandKeymapId, commandKeymapIds, effectiveKey, keymapCommand, keymapLabel, keymapSavedNotice, loadKeymaps, prepareKeymapChange, writeKeymaps, type KeymapBindings, type PiKeybindings } from "../lib/keymaps.ts";
+import { commandKeymapId, commandKeymapIds, decodeEnyeChord, effectiveKey, keymapCommand, keymapLabel, keymapSavedNotice, loadKeymaps, normalizeKeyId, prepareKeymapChange, PROFILE_CYCLE_EVENT, writeKeymaps, type KeymapBindings, type PiKeybindings } from "../lib/keymaps.ts";
 import { GentleAiDevBinaryOverrideError, resolveGentleAiDevBinaryOverride } from "../lib/gentle-ai-binary.ts";
 import { DOUBLE_ESC_CANCEL_HINT, floatPromptRow, framePromptLines, panelPromptRow, resolvePromptLayout, IDLE_ESC_CLEAR_HINT, PANEL_BUTTON, PROMPT_HINT, PROMPT_STATE, SHELL_PULSE_MS, SHELL_PULSE_WATCHDOG_MS, withPromptHint, workingTick, type PromptState } from "../lib/shell-prompt.ts";
 import { stripAnsi } from "../lib/terminal-theme.ts";
@@ -555,6 +555,8 @@ interface PromptEditorDeps {
 	onTopRowClick?: (index: number) => void;
 	/** Open the same sheet as /gentle:panel. */
 	onPanelClick?: () => void;
+	/** Runs a Gentle shortcut Pi cannot register; true when the key was one. */
+	onShortcutKey?(data: string): boolean;
 }
 
 const PROMPT_FRAME_ROLE = "border";
@@ -888,6 +890,7 @@ export class GentlePromptEditor extends CustomEditor {
 			this.pendingIdleClearDeadline = undefined;
 			this.pendingIdleClearText = undefined;
 		}
+		if (this.pasteFrame === undefined && this.deps.onShortcutKey?.(data)) return;
 		// Vim owns its modal keys and paste frames. Ordinary editing retains
 		// native selection before the prompt's existing input chain, but a
 		// registered extension shortcut still owns its chord (gentle-shell#1565).
@@ -1575,7 +1578,7 @@ type PromptFactory = NonNullable<ReturnType<ExtensionContext["ui"]["getEditorCom
 function installPrompt(
 	ctx: ExtensionContext,
 	onCreated: (prompt: GentlePromptEditor) => void,
-	promptDeps: { now: () => number; doubleEscCancelEnabled: () => boolean; dispatchQueuedText: (text: string) => void; vimRuntimeVersion?: () => string | undefined; attachments?: ImageAttachments; readClipboardImage?: () => Promise<ClipboardImage | null>; panelChrome?: (tui: TUI) => boolean; panelButton?: (tui: TUI) => boolean; topRows?: (tui: TUI, width: number, hovered?: number) => string[]; onTopRowClick?: (tui: TUI, index: number) => void; onPanelClick?: () => void },
+	promptDeps: { now: () => number; doubleEscCancelEnabled: () => boolean; dispatchQueuedText: (text: string) => void; vimRuntimeVersion?: () => string | undefined; attachments?: ImageAttachments; readClipboardImage?: () => Promise<ClipboardImage | null>; panelChrome?: (tui: TUI) => boolean; panelButton?: (tui: TUI) => boolean; topRows?: (tui: TUI, width: number, hovered?: number) => string[]; onTopRowClick?: (tui: TUI, index: number) => void; onPanelClick?: () => void; onShortcutKey?: (ctx: ExtensionContext, data: string) => boolean },
 ): boolean {
 	const previous = ctx.ui.getEditorComponent() as PromptFactory | undefined;
 	if (previous && !previous[PROMPT_OWNER]) return false;
@@ -1599,6 +1602,7 @@ function installPrompt(
 			topRows: promptDeps.topRows ? (width, hovered) => promptDeps.topRows!(tui, width, hovered) : undefined,
 			onTopRowClick: promptDeps.onTopRowClick ? (index) => promptDeps.onTopRowClick!(tui, index) : undefined,
 			onPanelClick: promptDeps.onPanelClick,
+			onShortcutKey: promptDeps.onShortcutKey ? (data) => promptDeps.onShortcutKey!(ctx, data) : undefined,
 		});
 		// Pi's own docs require an explicit requestRender() after a state change
 		// (docs/tui.md: "Call tui.requestRender() after state changes"); no host
@@ -2064,6 +2068,25 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 	if (!shellEnabled(env)) return;
 	// Pi reads shortcuts once (startup and /reload), so the saved keymaps are read once too.
 	const keymaps = loadKeymaps(env);
+	const requestProfileCycle = (context: ExtensionContext, step: 1 | -1) => pi.events.emit(PROFILE_CYCLE_EVENT, { context, step });
+	// Pi cannot match the ñ chords, so the prompt reads those two; any other key is an ordinary shortcut.
+	const enyeSteps = new Map<string, 1 | -1>();
+	for (const [id, step] of [["profile.next", 1], ["profile.previous", -1]] as const) {
+		const key = effectiveKey(id, env, keymaps.bindings);
+		if (!key) continue;
+		const normalized = normalizeKeyId(key);
+		if (normalized === "alt+ñ" || normalized === "shift+alt+ñ") enyeSteps.set(normalized, step);
+		else pi.registerShortcut(key as Parameters<ExtensionAPI["registerShortcut"]>[0], {
+			description: `Switch to the ${step > 0 ? "next" : "previous"} session profile`,
+			handler: async (ctx) => requestProfileCycle(ctx, step),
+		});
+	}
+	const handleEnyeChord = (context: ExtensionContext, data: string): boolean => {
+		const chord = decodeEnyeChord(data);
+		const step = chord && enyeSteps.get(chord);
+		if (step) requestProfileCycle(context, step);
+		return step !== undefined;
+	};
 	let keymapsReported = false;
 	pi.on("session_start", (_event, ctx) => {
 		if (!keymaps.malformed || keymapsReported || !ctx.hasUI) return;
@@ -3118,7 +3141,8 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				topRows: (tui, width, hovered) => panelTopRows(tui, width, ctx.ui.theme, hovered),
 				// The mobile work row is the first top row; a tap on it opens the leading section's view.
 				onTopRowClick: (tui, index) => { if (chromeMode(tui) === "narrow" && index === 0) openWorkRow(tui, ctx); },
-				onPanelClick: () => { void openPanelSheet(ctx); } },
+				onPanelClick: () => { void openPanelSheet(ctx); },
+				onShortcutKey: handleEnyeChord },
 		);
 		imageAttachments.clear();
 		ctx.ui.setWidget(IMAGE_ATTACHMENTS_WIDGET_KEY, ownsPrompt
