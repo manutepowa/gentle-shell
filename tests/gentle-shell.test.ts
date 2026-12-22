@@ -2407,6 +2407,43 @@ test("duplicate registered paste marker disables Vim visibly and keeps ordinary 
 	} finally { editor.dispose(); }
 });
 
+function insertingVimEditor() {
+	const editor = new GentlePromptEditor(fakeTui as never, editorTheme as never, fakeKeybindings as never, {
+		fg: (_role, text) => text, bold: (text) => text, requestRender() {}, pending: () => false, now: () => 0,
+		doubleEscCancelEnabled: () => false, dispatchQueuedText() {}, tuiVersion: () => INSTALLED_PI,
+	});
+	const { undoStack } = editor as unknown as { undoStack: { pop(): unknown; clear(): void } };
+	const { pop, clear } = undoStack;
+	editor.setVimPolicy("on");
+	editor.handleInput("\x1b");
+	editor.handleInput("i");
+	assert.notEqual(undoStack.pop, pop, "INSERT observes the undo stack");
+	return { editor, assertReleased() { assert.equal(undoStack.pop, pop); assert.equal(undoStack.clear, clear); } };
+}
+
+test("a duplicate paste marker that disables Vim on Escape ends the insert session", () => {
+	const { editor, assertReleased } = insertingVimEditor();
+	try {
+		editor.handleInput(`\x1b[200~${"z".repeat(1001)}\x1b[201~`);
+		const marker = editor.getText();
+		assert.match(marker, /^\[paste #/i);
+		editor.insertTextAtCursor(marker);
+		editor.handleInput("\x1b");
+		assert.equal(editor.effectiveVimPolicy, "off");
+		assertReleased();
+		editor.setText("repaired");
+		const adapter = createVimEditorAdapter(editor, INSTALLED_PI);
+		assert.doesNotThrow(() => adapter.beginInsertSession(), "no stale session is left behind");
+		adapter.endInsertSession();
+	} finally { editor.dispose(); }
+});
+
+test("disposing the prompt during INSERT ends the insert session", () => {
+	const { editor, assertReleased } = insertingVimEditor();
+	editor.dispose();
+	assertReleased();
+});
+
 test("a duplicate marker introduced after Vim enable exits NORMAL with a visible warning", () => {
 	const notices: string[] = [];
 	const editor = new GentlePromptEditor(fakeTui as never, editorTheme as never, fakeKeybindings as never, {

@@ -57,7 +57,7 @@ interface Position { line: number; col: number }
 interface State { lines: string[]; cursorLine: number; cursorCol: number }
 interface Snapshot { state: State; pastes: Map<number, string>; pasteCounter: number }
 interface Stack { stack: Snapshot[]; length: number; push(snapshot: Snapshot): void; pop(): Snapshot | undefined; clear(): void }
-interface InsertSession { prefixRemoved: boolean; prefix: Snapshot[]; before: Snapshot; text: string; anchor: number; release?: () => void }
+interface InsertSession { prefixRemoved: boolean; prefix: Snapshot[]; before: Snapshot; text: string; anchor: number; release: () => void }
 const insertSessions = new WeakMap<object, InsertSession>();
 interface LayoutLine { text: string; hasCursor: boolean; cursorPos?: number }
 interface PrivateEditor {
@@ -248,6 +248,12 @@ function hasSnapshotShape(value: unknown): value is Snapshot {
     typeof value.pasteCounter === "number" && Number.isInteger(value.pasteCounter) && value.pasteCounter >= 0;
 }
 
+/** Drop an open insert session without grouping it. Needs no valid editor, so it also works when no adapter can be built. */
+export function abandonInsertSession(editor: object): void {
+  insertSessions.get(editor)?.release();
+  insertSessions.delete(editor);
+}
+
 export function createVimEditorAdapter(value: unknown, version: string, editorClass: typeof Editor = Editor, verifiedVersion?: string) {
   if (!hasEditorIdentity(value, version, editorClass, verifiedVersion)) throw new Error("Unsupported Pi editor layout/version");
   const editor = value as unknown as PrivateEditor;
@@ -279,19 +285,18 @@ export function createVimEditorAdapter(value: unknown, version: string, editorCl
       const cursor = editor.getCursor();
       const anchor = editor.state.lines.slice(0, cursor.line).reduce((n, line) => n + line.length + 1, 0) + cursor.col;
       const stack = editor.undoStack;
-      const session: InsertSession = { prefixRemoved: false, prefix: stack.stack.slice(), anchor,
-        before: structuredClone({ state: editor.state, pastes: editor.pastes, pasteCounter: editor.pasteCounter }), text: editor.getText() };
-      insertSessions.set(editor, session);
       // Undo and submission remove earlier snapshots through pop() and clear(); a full Pi 1.11.0
       // stack evicts them without either. Record which one happened until the session ends.
       const { pop, clear } = stack;
+      const session: InsertSession = { prefixRemoved: false, release: () => { stack.pop = pop; stack.clear = clear; }, prefix: stack.stack.slice(), anchor,
+        before: structuredClone({ state: editor.state, pastes: editor.pastes, pasteCounter: editor.pasteCounter }), text: editor.getText() };
+      insertSessions.set(editor, session);
       stack.pop = () => {
         const snapshot = pop.call(stack);
         if (snapshot && session.prefix.includes(snapshot)) session.prefixRemoved = true;
         return snapshot;
       };
       stack.clear = () => { session.prefixRemoved = true; clear.call(stack); };
-      session.release = () => { stack.pop = pop; stack.clear = clear; };
     },
     markInsertAnchor(): void {
       assertUniquePastes(editor);
@@ -303,8 +308,7 @@ export function createVimEditorAdapter(value: unknown, version: string, editorCl
     },
     endInsertSession(): string | undefined {
       const session = insertSessions.get(editor);
-      insertSessions.delete(editor);
-      session?.release?.();
+      abandonInsertSession(editor);
       assertUniquePastes(editor);
       if (!session) return;
       const stack = editor.undoStack;

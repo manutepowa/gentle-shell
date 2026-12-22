@@ -58,7 +58,7 @@ import { resolveHistoryCapture, writeHistoryCapturePolicy } from "../lib/history
 import { resolveTpsSettings, writeTpsSettings } from "../lib/tps-policy.ts";
 import { HERDR_TASK_SUMMARY_CHANGED, resolveHerdrTaskSummarySettings, writeHerdrTaskSummarySettings } from "../lib/herdr-task-summary-policy.ts";
 import { createRequire } from "node:module";
-import { createVimEditorAdapter, isAuditedPiEditorVersion } from "../lib/vim-editor-adapter.ts";
+import { abandonInsertSession, createVimEditorAdapter, isAuditedPiEditorVersion } from "../lib/vim-editor-adapter.ts";
 import { VimNormalEngine } from "../lib/vim-normal-engine.ts";
 import { VimOperatorEngine, type OperatorResult } from "../lib/vim-operator-engine.ts";
 import { VimVisualEngine } from "../lib/vim-visual-engine.ts";
@@ -779,6 +779,7 @@ export class GentlePromptEditor extends CustomEditor {
 		if (this.vimPolicy === "on" && !this.disablingUnsupportedVim) {
 			try { this.vimAdapter().endInsertSession(); } catch { /* Unsupported editor cannot group inserts. */ }
 		}
+		abandonInsertSession(this);
 		this.vimInsertIntent = undefined;
 		this.vimPolicy = policy;
 		this.vimNormal = false;
@@ -1499,6 +1500,7 @@ export class GentlePromptEditor extends CustomEditor {
 
 	dispose(): void {
 		this.disposed = true;
+		abandonInsertSession(this);
 		this.clearEditorHover();
 		this.stopWatchdog();
 	}
