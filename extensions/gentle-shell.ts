@@ -722,7 +722,7 @@ export class GentlePromptEditor extends CustomEditor {
 	private insertChip(attachments: ImageAttachments, image: ClipboardImage): void {
 		const { token } = attachments.add(image);
 		// Pi 1.11.0 caches wrapped lines by text and paste ids, so it cannot see that this token became atomic.
-		this.invalidate();
+		super.invalidate();
 		const cursor = this.getCursor();
 		const line = this.getLines()[cursor.line] ?? "";
 		const before = cursor.col > 0 && !/\s/.test(line[cursor.col - 1] ?? "") ? " " : "";

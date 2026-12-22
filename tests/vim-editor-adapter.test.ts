@@ -866,6 +866,38 @@ test("a submitted draft never returns through undo, even when the next draft fil
   assert.equal(e.getText(), " x".repeat(1099));
 });
 
+test("a draft undone during insert never returns, even when typing refills the undo stack", () => {
+  const e = editor();
+  e.setText("base");
+  const adapter = createVimEditorAdapter(e, INSTALLED_PI);
+  adapter.beginInsertSession();
+  e.handleInput("\x1f");
+  assert.equal(e.getText(), "");
+  for (let i = 0; i < 1000; i++) for (const key of " x") e.handleInput(key);
+  adapter.endInsertSession();
+  adapter.undo();
+  assert.equal(e.getText(), " x".repeat(999));
+});
+
+test("browsing history and returning to the draft keeps a long insert one undo unit", () => {
+  const e = editor();
+  e.setText("base");
+  e.addToHistory("prior");
+  e.handleInput("\x01");
+  const adapter = createVimEditorAdapter(e, INSTALLED_PI);
+  adapter.beginInsertSession();
+  e.render(40);
+  e.handleInput("\x1b[A");
+  assert.equal(e.getText(), "prior");
+  e.handleInput("\x1b[B");
+  assert.equal(e.getText(), "base");
+  e.handleInput("\x05");
+  for (let i = 0; i < 1000; i++) for (const key of " x") e.handleInput(key);
+  adapter.endInsertSession();
+  adapter.undo();
+  assert.equal(e.getText(), "base");
+});
+
 test("empty logical line accepts cursor column zero", () => {
   const e = editor();
   e.setText("a\n\nb");
