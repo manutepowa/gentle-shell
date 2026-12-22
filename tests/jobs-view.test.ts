@@ -3,6 +3,7 @@ import test from "node:test";
 import { getKeybindings, TuiAltScreen, visibleWidth, type Terminal, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { loadThemeFromPath } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
 import type { JobRecord } from "../lib/background-jobs.ts";
+import { highlightJobsCommand } from "../lib/jobs-command-highlight.ts";
 import { JobsView, type JobsViewDeps } from "../lib/jobs-view.ts";
 import { stripAnsi } from "../lib/terminal-theme.ts";
 
@@ -420,7 +421,7 @@ test("the selected job's command wraps to the detail pane's width instead of bei
 	const h = harness([job({ id: "build", command: longCommand })], 30);
 	const detail = detailColumn(h.screen(100));
 	const start = detail.findIndex((line) => line.startsWith("Command "));
-	const end = detail.findIndex((line) => line.startsWith("Status "));
+	const end = detail.findIndex((line, index) => index > start && line === "");
 	assert.ok(start >= 0 && end > start + 1, detail.join("\n"));
 	const wrapped = detail.slice(start, end);
 	assert.ok(wrapped.every((line) => !line.includes("…")), wrapped.join("\n"));
@@ -437,17 +438,16 @@ function foregrounds(line: string): string[] {
 	});
 }
 
-test("Gentle colors only executable words in a Bash command chain", () => {
-	const spans = ["test", " -f package.json && ", "glab", ' mr view 42 "a && git" && ', "git", " clone git && ", "git", " diff --name-only"];
-	const command = spans.join("");
+test("Gentle colors executables, numbers and strings in a Bash command chain", () => {
+	const spans: Array<[string, string?]> = [["test", "mdCode"], [" -f package.json && "], ["glab", "mdCode"], [" mr view "], ["42", "syntaxNumber"], [" "], ['"a && git"', "syntaxString"], [" && "], ["git", "mdCode"], [" clone git && "], ["git", "mdCode"], [" diff --name-only"]];
+	const command = spans.map(([text]) => text).join("");
 	const h = harness([job({ id: "branch", command })], 14, gentleTheme);
 	try {
 		const line = h.frame(180).find((row) => stripAnsi(row).includes(`Command ${command}`));
 		assert.ok(line, "the real Jobs frame displays the complete command");
 		const start = stripAnsi(line).indexOf(command);
 		const colors = foregrounds(line).slice(start, start + command.length);
-		const green = gentleTheme.getFgAnsi("mdCode");
-		assert.deepEqual(colors, spans.flatMap((span, index) => [...span].map(() => index % 2 === 0 ? green : "")), "test, glab and both git executables use the Gentle green; arguments and operators stay neutral");
+		assert.deepEqual(colors, spans.flatMap(([text, role]) => [...text].map(() => role ? gentleTheme.getFgAnsi(role as "mdCode") : "")), "test, glab and both git executables use the Gentle green; arguments and operators stay neutral");
 	} finally { h.view.dispose(); }
 });
 
@@ -457,7 +457,7 @@ test("Gentle command color resumes on wrapped executable cells and resets before
 	try {
 		const frame = h.frame(60);
 		const start = frame.findIndex((row) => stripAnsi(row).includes("Command "));
-		const end = frame.findIndex((row) => stripAnsi(row).includes("Status "));
+		const end = frame.findIndex((row) => stripAnsi(row).includes("No output yet.")) - 1;
 		assert.ok(start >= 0 && end > start + 1);
 		const column = stripAnsi(frame[start]!).indexOf("Command ") + "Command ".length;
 		const green = gentleTheme.getFgAnsi("mdCode");
@@ -492,7 +492,7 @@ test("command coloring preserves safe cleaning, wide argument wrapping, paging a
 	try {
 		const first = colored.frame();
 		assert.deepEqual(first.map(stripAnsi), plain.screen());
-		assert.ok(first.some((line) => line.includes(`Command ${green}printf\x1b[39m '`)));
+		assert.ok(first.some((line) => line.includes(`Command ${green}printf\x1b[39m    '`)));
 		const continuation = first.find((line) => !line.includes("Command") && line.includes("wide"));
 		assert.ok(continuation && !continuation.includes(green), "wrapped arguments stay neutral");
 		assert.doesNotMatch(first.join("\n"), /unsafe|\x1b\[31m/);
@@ -603,4 +603,118 @@ test("a new selection starts its details at the first page", () => {
 	h.interaction.handleInput("\n");
 	h.interaction.handleInput("j");
 	assert.ok(detailColumn(h.screen(100)).some((line) => line.startsWith("b · b")));
+});
+
+const script = [
+	"set -eo pipefail",
+	"",
+	"old=8b3ae00e",
+	"check_live() {",
+	"\ttest \"$(git rev-parse live)\" = \"$old\"",
+	"}",
+	"",
+	"while git show-ref --quiet \"refs/$ts\" ||",
+	"      test -e x; do",
+	"  n=$((n+1))",
+	"done",
+].join("\n");
+
+test("a multi-line command keeps its own lines, indentation and blank lines", () => {
+	const h = harness([job({ id: "live", command: `\n${script}\n` })], 30);
+	try {
+		const detail = detailColumn(h.screen(100));
+		const start = detail.findIndex((line) => line.startsWith("Command "));
+		const shown = detail.slice(start, start + script.split("\n").length + 1).map((line) => line.slice("Command ".length));
+		assert.deepEqual(shown, [...script.replace("\t", "    ").split("\n"), ""]);
+	} finally { h.view.dispose(); }
+});
+
+test("status and output stay above the command, so a long script never hides them", () => {
+	const h = harness([job({ id: "live", command: Array.from({ length: 40 }, () => script).join("\n") })], 14);
+	try {
+		const detail = detailColumn(h.screen(100));
+		assert.deepEqual(detail.slice(0, 4).map((line) => line.split(" ")[0]), ["live", "Status", "Output", "Command"]);
+	} finally { h.view.dispose(); }
+});
+
+test("executables are found at every command position of a script, and nowhere else", () => {
+	const executables = (command: string) => {
+		const words: string[] = [];
+		const text = highlightJobsCommand(command, (role, word) => { if (role === "mdCode") words.push(word); return word; });
+		assert.equal(stripAnsi(text), command, "highlighting never changes the text");
+		return words;
+	};
+	assert.deepEqual(executables(script.replace("\t", "    ")), ["set", "test", "git", "git", "test"]);
+	assert.deepEqual(executables("new=$(git rev-parse HEAD); echo done"), ["git", "echo"], "a substitution starts a command inside an assignment");
+	assert.deepEqual(executables("branches=(feat/a\n  local/b)\nfor b in a b; do\n  git merge $b\ndone"), ["git"], "array items and loop words are data");
+	assert.deepEqual(executables("python3 - <<'PY'\nimport os\nprint(1)\nPY\necho ok"), ["python3", "echo"], "a heredoc body is data");
+	assert.deepEqual(executables("git log \\\n  oneline # not a command\nls 2>&1 > out | wc -l"), ["git", "ls", "wc"], "continuations, comments and redirections start no command");
+	assert.deepEqual(executables("pnpm test && git clone echo"), ["pnpm", "git"], "an argument named like a command stays neutral");
+	assert.deepEqual(executables("if ! grep -q x f; then exit 1; fi\n(cd dir && make)"), ["grep", "exit", "cd", "make"]);
+});
+
+test("the theme's syntax colors cover keywords, strings, variables and functions of the command", () => {
+	const h = harness([job({ id: "live", command: script })], 30, gentleTheme);
+	try {
+		const frame = h.frame(100);
+		const colorOf = (rowText: string, text: string) => {
+			const line = frame.find((row) => stripAnsi(row).includes(rowText))!;
+			return foregrounds(line)[stripAnsi(line).indexOf(text)];
+		};
+		const green = gentleTheme.getFgAnsi("mdCode");
+		assert.equal(colorOf("while git", "git"), green);
+		assert.equal(colorOf("test -e", "test"), green, "builtins and programs share one executable color");
+		const colors = [green, colorOf("while git", "while"), colorOf("while git", '"refs'), colorOf("while git", "$ts"), colorOf("while git", "show-ref")];
+		assert.equal(new Set(colors).size, colors.length, "executable, keyword, string, variable and argument are all distinct");
+		assert.equal(colorOf("done", "done"), colorOf("while git", "while"));
+		assert.equal(colorOf("check_live()", "check_live"), gentleTheme.getFgAnsi("syntaxFunction"));
+		assert.equal(colorOf("git rev-parse", "git"), green, "a substitution inside a string is code, not text");
+	} finally { h.view.dispose(); }
+});
+
+test("the mouse wheel scrolls overflowing details and the frame shows the position", () => {
+	const tail = Array.from({ length: 20 }, (_, index) => `output line ${index}`);
+	const h = harness([job({ id: "build", command: script, tail })], 13);
+	try {
+		// 10 visible rows of: title, status, output, 11 command lines, blank, heading, 20 output lines.
+		const wheel = (text: string, wheelDelta: number, width = 100) => h.interaction.handleMouse({ ...mouse(h.frame(width), text, "wheel", "none"), wheelDelta } as TuiMouseEvent);
+		const first = h.screen();
+		assert.match(first.at(-1)!, / 1-10\/36 ─*╯$/);
+		assert.deepEqual(wheel("Status", 3), { handled: true, render: true });
+		const scrolled = h.screen();
+		assert.match(scrolled.at(-1)!, / 4-13\/36 ─*╯$/);
+		assert.ok(detailColumn(scrolled)[0]!.startsWith("Command "));
+		assert.equal(visibleWidth(scrolled.at(-1)!), 100);
+		wheel("Command", 500);
+		assert.match(h.screen().at(-1)!, / 27-36\/36 ─*╯$/);
+		assert.deepEqual(wheel("output line", 3), { handled: true, render: false }, "the end stays put");
+		wheel("output line", -500);
+		assert.deepEqual(h.screen(), first);
+		wheel("◐ build", 3);
+		assert.deepEqual(h.screen(), first, "the wheel over the list does not move the details");
+	} finally { h.view.dispose(); }
+});
+
+test("in a narrow terminal the wheel scrolls the details only while they are shown", () => {
+	const h = harness([job({ id: "build", command: script })], 9);
+	try {
+		const list = h.screen(50);
+		assert.match(list.at(-1)!, /^╰─+╯$/);
+		h.interaction.handleMouse({ ...mouse(h.frame(50), "build", "wheel", "none"), wheelDelta: 3 } as TuiMouseEvent);
+		assert.deepEqual(h.screen(50), list);
+		h.interaction.handleInput("\t");
+		assert.match(h.screen(50).at(-1)!, / 1-6\/\d+ /);
+		h.interaction.handleMouse({ ...mouse(h.frame(50), "Status", "wheel", "none"), wheelDelta: 2 } as TuiMouseEvent);
+		assert.match(h.screen(50).at(-1)!, / 3-8\/\d+ /);
+	} finally { h.view.dispose(); }
+});
+
+test("details that fit show no position and ignore the wheel", () => {
+	const h = harness([job({ id: "build", tail: ["done"] })], 14);
+	try {
+		const first = h.screen();
+		assert.match(first.at(-1)!, /^╰─+╯$/);
+		assert.equal(h.interaction.handleMouse({ ...mouse(h.frame(), "Status", "wheel", "none"), wheelDelta: 3 } as TuiMouseEvent), undefined);
+		assert.deepEqual(h.screen(), first);
+	} finally { h.view.dispose(); }
 });

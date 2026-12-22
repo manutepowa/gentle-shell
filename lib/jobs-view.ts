@@ -75,6 +75,8 @@ const fit = (text: string, width: number) => {
 	return clipped + " ".repeat(Math.max(0, width - visibleWidth(clipped)));
 };
 const clean = (text: string) => sanitizeTerminalText(text).replace(/\s+/g, " ");
+/** A command keeps its own lines and indentation; only blank edges are dropped. */
+const cleanCommand = (text: string) => sanitizeTerminalText(text).replace(/\t/g, "    ").replace(/^(?: *\n)+/, "").trimEnd();
 
 export class JobsView {
 	private readonly deps: JobsViewDeps;
@@ -133,6 +135,7 @@ export class JobsView {
 				if (hovered) this.deps.requestRender();
 				return undefined;
 			}
+			if (event.type === "wheel") return this.wheelDetails(event);
 			if (!this.targetAt(event)) return undefined;
 			return this.pointerRegion.handleMouse(event);
 		} finally {
@@ -147,7 +150,7 @@ export class JobsView {
 		const delta = this.detailOverflows() ? scrollDelta(data, this.detailSize!.rows) : 0;
 		if (data === "q") this.close();
 		// Ctrl+J is also a bare LF, which some terminals send for Enter: it pages only details that do not fit.
-		else if (delta) this.pageDetails(delta);
+		else if (delta) this.scrollDetails(delta);
 		else if (matchesKey(data, Key.escape)) {
 			if (this.details) this.details = false;
 			else this.close();
@@ -207,7 +210,7 @@ export class JobsView {
 			const hovered = kind !== undefined && this.hovered === JSON.stringify([kind, kind === TARGET.CLOSE ? undefined : selected?.id]);
 			return paintHoverable(theme, key, hovered, ROLE.KEY) + (label ? ` ${paintHoverable(theme, label, hovered, ROLE.KEY_TEXT)}` : "");
 		}).join(keys.gap);
-		return [top, ...body, `${bar} ${fit(footer, inner - 2)} ${bar}`, theme.fg(ROLE.FRAME, `╰${rule(inner)}╯`)];
+		return [top, ...body, `${bar} ${fit(footer, inner - 2)} ${bar}`, theme.fg(ROLE.FRAME, `╰${this.position(inner)}╯`)];
 	}
 
 	private orderedJobs(): JobRecord[] {
@@ -253,9 +256,28 @@ export class JobsView {
 		return !!this.detailSize && this.detailSize.lines > this.detailSize.rows;
 	}
 
-	private pageDetails(delta: number): void {
+	private scrollDetails(delta: number): boolean {
 		const size = this.detailSize!;
-		this.detailScroll = Math.max(0, Math.min(size.lines - size.rows, this.detailScroll + delta));
+		const next = Math.max(0, Math.min(size.lines - size.rows, this.detailScroll + delta));
+		if (next === this.detailScroll) return false;
+		this.detailScroll = next;
+		return true;
+	}
+
+	/** The wheel scrolls the details under it, and only when they do not fit. */
+	private wheelDetails(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		const layout = measureAgentsViewLayout(event.width, this.deps.rows(), this.details);
+		const overDetails = event.y >= 1 && event.y <= layout.bodyRows && event.x >= layout.threadX && event.x < layout.threadX + layout.threadWidth;
+		if (!overDetails || !this.detailOverflows()) return undefined;
+		return { handled: true, render: this.scrollDetails(event.wheelDelta ?? 0) };
+	}
+
+	/** The bottom rule, carrying the visible line range while the details overflow. */
+	private position(width: number): string {
+		if (!this.detailOverflows()) return rule(width);
+		const { lines, rows } = this.detailSize!;
+		const label = ` ${this.detailScroll + 1}-${this.detailScroll + rows}/${lines} `;
+		return label.length < width ? `${rule(width - label.length - 1)}${label}─` : rule(width);
 	}
 
 	/** The command wrapped under its label, so no part of it is cut at the pane's edge. */
@@ -266,7 +288,7 @@ export class JobsView {
 		// Keep highlighting independent of pane width; theme changes invalidate it.
 		let highlight = this.commandHighlight;
 		if (highlight?.source !== command) {
-			const text = highlightJobsCommand(clean(command), (word) => this.deps.theme.fg("mdCode", word));
+			const text = highlightJobsCommand(cleanCommand(command), (role, text) => this.deps.theme.fg(role, text));
 			highlight = this.commandHighlight = { source: command, text };
 		}
 		if (highlight.wrapped?.width !== room) {
@@ -284,9 +306,9 @@ export class JobsView {
 		}
 		const head = [
 			theme.fg(ROLE.TITLE, `${clean(job.label)} · ${job.id}`),
-			...this.commandLines(job.command, width),
 			`${theme.fg(ROLE.META, "Status ")} ${clean(jobOutcome(job))} · ${this.elapsed(job)}${job.kind === "monitor" ? ` · ${job.events ?? 0} event${job.events === 1 ? "" : "s"}` : ""}`,
 			`${theme.fg(ROLE.META, "Output ")} ${clean(job.outputPath)}`,
+			...this.commandLines(job.command, width),
 			"",
 		];
 		// Details that fit keep the latest output that has room; taller ones keep all of it and page.
