@@ -57,7 +57,9 @@ interface Position { line: number; col: number }
 interface State { lines: string[]; cursorLine: number; cursorCol: number }
 interface Snapshot { state: State; pastes: Map<number, string>; pasteCounter: number }
 interface Stack { stack: Snapshot[]; length: number; push(snapshot: Snapshot): void; pop(): Snapshot | undefined }
-interface InsertSession { prefix: Snapshot[]; before: Snapshot; text: string; anchor: number }
+// Pi 1.11.0 keeps at most this many undo snapshots (UNDO_STACK_LIMIT in undo-stack.js).
+const UNDO_STACK_LIMIT = 1000;
+interface InsertSession { state: State; prefix: Snapshot[]; before: Snapshot; text: string; anchor: number }
 const insertSessions = new WeakMap<object, InsertSession>();
 interface LayoutLine { text: string; hasCursor: boolean; cursorPos?: number }
 interface PrivateEditor {
@@ -277,7 +279,7 @@ export function createVimEditorAdapter(value: unknown, version: string, editorCl
       if (insertSessions.has(editor)) throw new Error("Insert session already active");
       const cursor = editor.getCursor();
       const anchor = editor.state.lines.slice(0, cursor.line).reduce((n, line) => n + line.length + 1, 0) + cursor.col;
-      insertSessions.set(editor, { prefix: editor.undoStack.stack.slice(), anchor,
+      insertSessions.set(editor, { state: editor.state, prefix: editor.undoStack.stack.slice(), anchor,
         before: structuredClone({ state: editor.state, pastes: editor.pastes, pasteCounter: editor.pasteCounter }), text: editor.getText() });
     },
     markInsertAnchor(): void {
@@ -297,8 +299,9 @@ export function createVimEditorAdapter(value: unknown, version: string, editorCl
       // Submission clears Pi's stack. Never resurrect a pre-submit snapshot.
       // Pi 1.11.0 drops the oldest snapshots of a full stack, so match the part of the prefix that is left.
       const dropped = session.prefix.length > 0 && stack.stack.length > 0 ? session.prefix.indexOf(stack.stack[0]!) : 0;
-      if (dropped < 0) return;
-      const prefix = session.prefix.slice(dropped);
+      // None left: a full stack evicted them all, unless submission (which replaces the state object) or undo removed them.
+      if (dropped < 0 && (editor.state !== session.state || stack.length < UNDO_STACK_LIMIT)) return;
+      const prefix = dropped < 0 ? [] : session.prefix.slice(dropped);
       const depth = prefix.length;
       if (stack.length < depth || stack.length !== stack.stack.length ||
           prefix.some((snapshot, index) => stack.stack[index] !== snapshot)) return;

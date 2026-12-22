@@ -76,6 +76,17 @@ test("the paste key inserts an image chip, spaced from adjacent text", async () 
 	assert.equal(attachments.size, 1);
 });
 
+test("registering a chip rewraps an unchanged line that already shows its token", async () => {
+	const { editor } = chipEditor(async () => png());
+	editor.setText("abcde[Image#1]\n");
+	const splitToken = () => CustomEditor.prototype.render.call(editor, 11).some((row) => stripAnsi(row).includes("abcde[Imag"));
+	assert.ok(splitToken(), "before the paste the token is plain text");
+	editor.handleInput(PASTE_KEY);
+	await settle();
+	assert.equal(editor.getText().trimEnd(), "abcde[Image#1]\n[Image#1]");
+	assert.ok(!splitToken(), "a registered chip never splits across rows");
+});
+
 test("one Backspace removes the whole chip; typed look-alike text stays ordinary", async () => {
 	const { editor } = chipEditor(async () => png());
 	editor.setText("look");

@@ -841,6 +841,31 @@ test("an insert session on a full undo stack is still one undo unit", () => {
   assert.equal(e.getText(), "base ");
 });
 
+test("one undo restores the draft after an insert evicts the whole earlier undo stack", () => {
+  const e = editor();
+  e.setText("base");
+  const host = e as unknown as { pushUndoSnapshot(): void };
+  for (let i = 0; i < 1000; i++) host.pushUndoSnapshot();
+  const adapter = createVimEditorAdapter(e, INSTALLED_PI);
+  adapter.beginInsertSession();
+  for (let i = 0; i < 1000; i++) for (const key of " x") e.handleInput(key);
+  assert.equal(adapter.endInsertSession(), " x".repeat(1000));
+  adapter.undo();
+  assert.equal(e.getText(), "base");
+});
+
+test("a submitted draft never returns through undo, even when the next draft fills the undo stack", () => {
+  const e = editor();
+  e.setText("sent");
+  const adapter = createVimEditorAdapter(e, INSTALLED_PI);
+  adapter.beginInsertSession();
+  (e as unknown as { submitValue(): void }).submitValue();
+  for (let i = 0; i < 1100; i++) for (const key of " x") e.handleInput(key);
+  assert.equal(adapter.endInsertSession(), undefined);
+  adapter.undo();
+  assert.equal(e.getText(), " x".repeat(1099));
+});
+
 test("empty logical line accepts cursor column zero", () => {
   const e = editor();
   e.setText("a\n\nb");
