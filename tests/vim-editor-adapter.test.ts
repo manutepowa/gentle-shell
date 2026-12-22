@@ -16,6 +16,19 @@ function resolveFakeCursors(rows: string[], hardware = false): string[] {
   return host.resolveFakeCursors.call({ __proto__: host, showHardwareCursor: hardware }, rows);
 }
 
+// Pi 1.11.0 replaced layoutText with a cached layout whose rows are built on request.
+function hostLayout(editor: unknown, width: number): Array<{ text: string; hasCursor: boolean; cursorPos?: number }> {
+  const host = editor as {
+    layoutText?(width: number): ReturnType<typeof hostLayout>;
+    getVisualLayout(width: number): { rows: unknown[] };
+    findCurrentVisualLine(layout: unknown): number;
+    layoutRows(layout: unknown, start: number, end: number, cursorRow: number): ReturnType<typeof hostLayout>;
+  };
+  if (host.layoutText) return host.layoutText(width);
+  const layout = host.getVisualLayout(width);
+  return host.layoutRows(layout, 0, layout.rows.length, host.findCurrentVisualLine(layout));
+}
+
 function editor(): Editor {
   return new Editor({ terminal: { rows: 24 }, requestRender() {} } as never, { borderColor: (s: string) => s } as never);
 }
@@ -277,12 +290,12 @@ test("resolveVimRuntime resolves local bundle cli entrypoint when provided", () 
 });
 
 test("audited Pi editor releases are one frozen exact allowlist that includes the installed TUI", () => {
-  assert.deepEqual([...AUDITED_PI_EDITOR_VERSIONS], ["0.99.1", "0.99.2", "1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.1", "1.10.0"]);
+  assert.deepEqual([...AUDITED_PI_EDITOR_VERSIONS], ["0.99.1", "0.99.2", "1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.1", "1.10.0", "1.11.0"]);
   assert.equal(bundledAgent.VERSION, INSTALLED_PI, "bundled and local metadata must describe the same actual installed release");
   assert.ok(Object.isFrozen(AUDITED_PI_EDITOR_VERSIONS));
   assert.throws(() => (AUDITED_PI_EDITOR_VERSIONS as unknown as string[]).push("0.99.3"), TypeError);
   assert.ok(isAuditedPiEditorVersion(INSTALLED_PI), `installed pi-tui ${INSTALLED_PI} must be audited`);
-  for (const unknown of ["0.99.3", "0.99.10", "0.99", "v0.99.2", " 0.99.2", "0.99.2-rc.1", ">=0.99.2", "1.0.1", ">=1.0.0", "v1.0.0", " 1.0.0", "1.0.0-rc.1", "1.2.1", "1.2.0-rc.1", "v1.2.0", ">=1.2.0", "1.4.1", "1.6.2", "1.6.0-rc.1", "1.8.1", "1.8.0-rc.1", "1.9.0", "1.9.2", "1.9.1-rc.1", "1.10.1", "1.10.0-rc.1", "1.5.3", "1.5.2-rc.1", "1.4.0-rc.1", undefined, 99.2]) {
+  for (const unknown of ["0.99.3", "0.99.10", "0.99", "v0.99.2", " 0.99.2", "0.99.2-rc.1", ">=0.99.2", "1.0.1", ">=1.0.0", "v1.0.0", " 1.0.0", "1.0.0-rc.1", "1.2.1", "1.2.0-rc.1", "v1.2.0", ">=1.2.0", "1.4.1", "1.6.2", "1.6.0-rc.1", "1.8.1", "1.8.0-rc.1", "1.9.0", "1.9.2", "1.9.1-rc.1", "1.10.1", "1.10.0-rc.1", "1.11.1", "1.11.0-rc.1", "1.5.3", "1.5.2-rc.1", "1.4.0-rc.1", undefined, 99.2]) {
     assert.equal(isAuditedPiEditorVersion(unknown), false, String(unknown));
   }
 });
@@ -783,8 +796,8 @@ test("split paste marker paints its visible cells across scroll without selectin
   adapter.move({ line: 0, col: pasteEnd });
   const rows = adapter.renderSelection(8, { line: 0, col: 35 }, { line: 0, col: pasteEnd });
   assert.ok((e as unknown as { scrollOffset: number }).scrollOffset > 0);
-  const internal = e as unknown as { scrollOffset: number; layoutText(width: number): Array<{ text: string; hasCursor: boolean; cursorPos?: number }> };
-  const layout = internal.layoutText(7);
+  const internal = e as unknown as { scrollOffset: number };
+  const layout = hostLayout(e, 7);
   let start = layout.slice(0, internal.scrollOffset).reduce((n, chunk) => n + chunk.text.length, 0);
   const painted = rows.slice(1, -1).map((row, index) => {
     const chunk = layout[internal.scrollOffset + index]!;
@@ -810,6 +823,22 @@ test("installed-version mismatch fails closed without changing the rendered fram
   assert.deepEqual(e.render(12), frame);
   assert.equal(e.getText(), "abcd");
   assert.deepEqual(e.getCursor(), { line: 0, col: 4 });
+});
+
+test("an insert session on a full undo stack is still one undo unit", () => {
+  const e = editor();
+  e.setText("base ");
+  const adapter = createVimEditorAdapter(e, INSTALLED_PI);
+  const undo = (e as unknown as { undoStack: { stack: unknown[] } }).undoStack;
+  // Pi 1.11.0 keeps 1000 snapshots and drops the oldest on the next push.
+  for (let i = 0; i < 1000; i++) (e as unknown as { pushUndoSnapshot(): void }).pushUndoSnapshot();
+  assert.ok(undo.stack.length >= 1000);
+  adapter.beginInsertSession();
+  for (const char of "one two") e.handleInput(char);
+  assert.equal(adapter.endInsertSession(), "one two");
+  assert.equal(e.getText(), "base one two");
+  adapter.undo();
+  assert.equal(e.getText(), "base ");
 });
 
 test("empty logical line accepts cursor column zero", () => {

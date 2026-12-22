@@ -266,6 +266,19 @@ function assistantEntry(usage: { input: number; output: number; cost: number }) 
 	};
 }
 
+// Pi 1.11.0 replaced layoutText with a cached layout whose rows are built on request.
+function hostLayout(editor: unknown, width: number): Array<{ text: string; hasCursor: boolean; cursorPos?: number }> {
+	const host = editor as {
+		layoutText?(width: number): ReturnType<typeof hostLayout>;
+		getVisualLayout(width: number): { rows: unknown[] };
+		findCurrentVisualLine(layout: unknown): number;
+		layoutRows(layout: unknown, start: number, end: number, cursorRow: number): ReturnType<typeof hostLayout>;
+	};
+	if (host.layoutText) return host.layoutText(width);
+	const layout = host.getVisualLayout(width);
+	return host.layoutRows(layout, 0, layout.rows.length, host.findCurrentVisualLine(layout));
+}
+
 test("buildShellBarModel reads session, model, and footer data", () => {
 	const { pi } = fakePi();
 	const { ctx } = fakeContext({
@@ -2326,8 +2339,8 @@ test("framed scrolled paste marker paints exactly its split visible cells", () =
 		adapter.move({ line: 0, col: pasteEnd });
 		editor.focused = true;
 		const rows = editor.render(10);
-		const internal = editor as unknown as { scrollOffset: number; layoutText(width: number): Array<{ text: string; hasCursor: boolean; cursorPos?: number }> };
-		const layout = internal.layoutText(7);
+		const internal = editor as unknown as { scrollOffset: number };
+		const layout = hostLayout(editor, 7);
 		let offset = layout.slice(0, internal.scrollOffset).reduce((n, chunk) => n + chunk.text.length, 0);
 		assert.ok(internal.scrollOffset > 0);
 		const selected = rows.slice(1, -1).map((row, index) => {

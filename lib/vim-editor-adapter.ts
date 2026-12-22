@@ -1,7 +1,7 @@
 import { CURSOR_MARKER, Editor, visibleWidth } from "@earendil-works/pi-tui";
 import { createRequire } from "node:module";
 
-// Private shape audited against @earendil-works/pi-tui 0.99.1, 0.99.2, 1.0.0, 1.1.0, 1.2.0, 1.3.0, 1.4.0, 1.5.0, 1.5.1, 1.5.2, 1.6.0, 1.6.1, 1.7.0, 1.8.0, 1.9.1 and 1.10.0:
+// Private shape audited against @earendil-works/pi-tui 0.99.1, 0.99.2, 1.0.0, 1.1.0, 1.2.0, 1.3.0, 1.4.0, 1.5.0, 1.5.1, 1.5.2, 1.6.0, 1.6.1, 1.7.0, 1.8.0, 1.9.1, 1.10.0 and 1.11.0:
 // editor.js state/pastes/history, sticky cursor reset, layoutText/render geometry,
 // autocomplete cancellation and { state, pastes, pasteCounter } undo restoration;
 // undo-stack.js clone-on-push/pop snapshots. The two 0.99 releases ship identical
@@ -48,6 +48,10 @@ import { createRequire } from "node:module";
 // so the audited state, paste registry, layout, render, undo and autocomplete contracts are unchanged.
 // 1.10.0 keeps editor.js, undo-stack.js, editor-component.js, keys.js, autocomplete.js and custom-editor.js
 // byte-identical to 1.9.1. Width fast paths and per-line cursor resolution preserve the editor's layout and cursor markers.
+// 1.11.0 keeps editor-component.js, keys.js, keybindings.js and custom-editor.js byte-identical to 1.10.0. editor.js replaces
+// layoutText/buildVisualLineMap with a cached getVisualLayout plus layoutRows (same row text and cursor; the cache compares
+// line contents, so direct state writes stay safe) and keeps completion triggers out of the text; undo-stack.js drops its
+// oldest snapshot beyond 1000, so an insert session must accept a prefix that lost entries from its bottom.
 // Never silently adapt another build: undo also owns the paste registry.
 interface Position { line: number; col: number }
 interface State { lines: string[]; cursorLine: number; cursorCol: number }
@@ -75,7 +79,12 @@ interface PrivateEditor {
   scrollOffset: number;
   renderedVisibleLineCount: number;
   paddingX: number;
-  layoutText(width: number): LayoutLine[];
+  /** Pi 1.10.0 and older. */
+  layoutText?(width: number): LayoutLine[];
+  /** Pi 1.11.0 and newer: these three replace layoutText. */
+  getVisualLayout?(width: number): { rows: unknown[] };
+  layoutRows?(layout: { rows: unknown[] }, start: number, end: number, cursorRow: number): LayoutLine[];
+  findCurrentVisualLine?(layout: { rows: unknown[] }): number;
   render(width: number): string[];
   lastWidth: number;
   pushUndoSnapshot(): void;
@@ -88,7 +97,7 @@ interface PrivateEditor {
 
 // The single audited-release source for the adapter and Gentle Shell's runtime
 // identity gates. Add a release only after re-auditing the files named above.
-export const AUDITED_PI_EDITOR_VERSIONS = Object.freeze(["0.99.1", "0.99.2", "1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.1", "1.10.0"] as const);
+export const AUDITED_PI_EDITOR_VERSIONS = Object.freeze(["0.99.1", "0.99.2", "1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.1", "1.10.0", "1.11.0"] as const);
 export type AuditedPiEditorVersion = (typeof AUDITED_PI_EDITOR_VERSIONS)[number];
 
 export function isAuditedPiEditorVersion(version: unknown): version is AuditedPiEditorVersion {
@@ -184,6 +193,15 @@ function highlightRenderedRow(row: string, chunk: LayoutLine, left: number, righ
   return result;
 }
 
+/** Every layout row of the text at `width`, or undefined when the editor has neither known layout API. */
+function layoutLines(editor: PrivateEditor, width: number): LayoutLine[] | undefined {
+  if (typeof editor.layoutText === "function") return editor.layoutText(width);
+  if (typeof editor.getVisualLayout !== "function" || typeof editor.layoutRows !== "function" ||
+      typeof editor.findCurrentVisualLine !== "function") return undefined;
+  const layout = editor.getVisualLayout(width);
+  return editor.layoutRows(layout, 0, layout.rows.length, editor.findCurrentVisualLine(layout));
+}
+
 function boundaries(line: string, editor: Pick<PrivateEditor, "pastes" | "atomicSpans">): number[] {
   const units = [...segmenter.segment(line)].map((part) => part.index);
   const spans = [...line.matchAll(marker)]
@@ -244,7 +262,9 @@ export function createVimEditorAdapter(value: unknown, version: string, editorCl
       !editor.history.every((line) => typeof line === "string") ||
       typeof editor.pushUndoSnapshot !== "function" || typeof editor.undo !== "function" || typeof editor.setCursorCol !== "function" ||
       typeof editor.cancelAutocomplete !== "function" || typeof editor.exitHistoryBrowsing !== "function" ||
-      typeof editor.layoutText !== "function" || typeof editor.render !== "function" ||
+      (typeof editor.layoutText !== "function" && (typeof editor.getVisualLayout !== "function" ||
+        typeof editor.layoutRows !== "function" || typeof editor.findCurrentVisualLine !== "function")) ||
+      typeof editor.render !== "function" ||
       !Number.isInteger(editor.paddingX) || editor.paddingX < 0) {
     throw new Error("Unsupported Pi editor layout/version");
   }
@@ -275,9 +295,13 @@ export function createVimEditorAdapter(value: unknown, version: string, editorCl
       if (!session) return;
       const stack = editor.undoStack;
       // Submission clears Pi's stack. Never resurrect a pre-submit snapshot.
-      const depth = session.prefix.length;
+      // Pi 1.11.0 drops the oldest snapshots of a full stack, so match the part of the prefix that is left.
+      const dropped = session.prefix.length > 0 && stack.stack.length > 0 ? session.prefix.indexOf(stack.stack[0]!) : 0;
+      if (dropped < 0) return;
+      const prefix = session.prefix.slice(dropped);
+      const depth = prefix.length;
       if (stack.length < depth || stack.length !== stack.stack.length ||
-          session.prefix.some((snapshot, index) => stack.stack[index] !== snapshot)) return;
+          prefix.some((snapshot, index) => stack.stack[index] !== snapshot)) return;
       const after = editor.getText();
       const inserted = after.startsWith(session.text.slice(0, session.anchor)) &&
         after.endsWith(session.text.slice(session.anchor)) ? after.slice(session.anchor, after.length - (session.text.length - session.anchor)) : undefined;
@@ -384,7 +408,8 @@ export function createVimEditorAdapter(value: unknown, version: string, editorCl
       const padding = Math.min(editor.paddingX, maxPadding);
       const layoutWidth = Math.max(1, width - padding * 2 - (padding ? 0 : 1));
       if (editor.lastWidth !== layoutWidth || !Number.isInteger(editor.scrollOffset) || editor.scrollOffset < 0) return rows;
-      const layout = editor.layoutText(layoutWidth);
+      const layout = layoutLines(editor, layoutWidth);
+      if (!layout) return rows;
       if (!Number.isInteger(editor.renderedVisibleLineCount) || editor.renderedVisibleLineCount < 1 ||
           editor.renderedVisibleLineCount + 2 > rows.length) return rows;
       const visible = layout.slice(editor.scrollOffset, editor.scrollOffset + editor.renderedVisibleLineCount);
