@@ -66,7 +66,7 @@ The [v2.6.0 release](https://github.com/Gentleman-Programming/gentle-pi/releases
 - The Agents List and Details views preserve the orchestrator/session hierarchy and completion, abort, and lost-exit history. Parent-child queries and notifications have an explicit handoff path, while model, effort, and usage stay observable per task.
 - Named `/gentle:profiles` atomically route the orchestrator separately from packaged and review roles, and carry a per-profile orchestrator workflow mode (`w` on the models screen: organic, where the orchestrator may implement inline, or full delegation, where every implementation goes to a subagent); see the [technical reference](readme-reference.md#agent-model-profiles) for the profile model. Full delegation pays off with an expensive orchestrator and light workers; on small tasks it costs a few times the wall time of organic, so see [Orchestrator workflow mode](readme-reference.md#orchestrator-workflow-mode) for the measured cost and which mode to pick. A profile can also turn on [Controlled Engineering](readme-reference.md#controlled-engineering) (`c` on the models screen, off by default), which adds authoring rules against unrequested machinery to the sessions that write or verify code.
 
-The source checkout declares `gentle-pi` `5.3.0` with a package-local Gentle AI `v5.3.0` pin; the source manifest does not establish whether that version is published. The mirror uses the signed provider bundle `1.7.0` published with v5.3.0. The native review CLI still advertises `capabilities/v2.6` without legacy authority.
+The source checkout declares `gentle-pi` `5.5.0` with a package-local Gentle AI `v5.4.0` pin; the source manifest does not establish whether that version is published. The mirror uses the signed provider bundle `1.8.0` published with v5.4.0. The native review CLI still advertises `capabilities/v2.6` without legacy authority.
 
 ## Shell interactions and runtime behavior
 
@@ -85,7 +85,7 @@ In fullscreen, visible click targets use the shared orange hover role (`warning`
 
 Moving to blank space inside a modal, keyboard navigation, resizing and disposal clear its hover. Native centered-overlay routing does not deliver motion outside the card, so the previous highlight can remain until the pointer returns or the view changes. Hover also depends on the terminal forwarding motion events; clicks remain usable when a multiplexer does not forward plain motion.
 
-In regular mode the terminal owns mouse input, so use the keyboard instead. Review-consent dialogs are not changed by these modal controls.
+In regular mode the terminal owns mouse input, so use the keyboard instead.
 
 ### Fullscreen layout
 
@@ -200,7 +200,7 @@ Captured evidence (`gentle-pi.session-change/v1`) is still stored for session st
 
 ### Scroll keys
 
-Agents threads, Changes diffs, overflowing Jobs details, questionnaire previews and read-only review consent details use Pi’s `tui.altScreen.halfPageDown` and `tui.altScreen.halfPageUp` (for example, `shift+alt+j` and `shift+alt+k`). Each moves half the visible pane. Where supported, `Ctrl+J` and `Ctrl+K` still page a full pane **only when the corresponding binding is unset**. Page Up/Down keep their usual paging behavior.
+Agents threads, Changes diffs, overflowing Jobs details and questionnaire previews use Pi’s `tui.altScreen.halfPageDown` and `tui.altScreen.halfPageUp` (for example, `shift+alt+j` and `shift+alt+k`). Each moves half the visible pane. Where supported, `Ctrl+J` and `Ctrl+K` still page a full pane **only when the corresponding binding is unset**. Page Up/Down keep their usual paging behavior.
 
 ### Browse changes
 
