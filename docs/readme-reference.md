@@ -104,8 +104,8 @@ controls titles in these files; existing Herdr behavior is unchanged.
 Interactive top-level Gentle Shell sessions also keep a bounded JSON snapshot of
 everything the terminal UI shows (model, profile, context, cost, plan usage,
 permission mode, todo, changes, subagents, jobs, review, stats, activity and the
-open question) under `<agentDir>/desktop/sessions/<sessionId>.json`, for the
-Gentle Shell Desktop mods. See [desktop feed format](desktop-feed.md).
+open question) under `<agentDir>/desktop/sessions/<sessionId>.json`, for
+external clients. See [desktop feed format](desktop-feed.md).
 
 ## OSC 7501 activity records
 
@@ -258,7 +258,7 @@ This installs the current npm release from the `latest` dist-tag. For a reproduc
 
 ### Source checkout
 
-This checkout declares `gentle-pi` `5.5.0` in [`package.json`](../package.json), with a package-local Gentle AI `v5.4.0` pin. Checkout metadata alone is not proof of npm publication; verify the registry version and its release workflow.
+This checkout declares `gentle-pi` `5.6.1` in [`package.json`](../package.json), with a package-local Gentle AI `v5.4.0` pin. Checkout metadata alone is not proof of npm publication; verify the registry version and its release workflow.
 
 ### Pi compatibility
 
@@ -345,7 +345,6 @@ gentle-shell upgrade [--channel release|main]
 gentle-shell upgrade --rollback
 gentle-shell update [pi|self|--self|--all] [--latest]
 gentle-shell self-uninstall [--dry-run] [--yes] [--include-shared]
-gentle-shell desktop [--yes] [--no-open] | --status | --uninstall
 ```
 
 ### Flags
@@ -649,17 +648,6 @@ when empty. Like `upgrade`, it runs before any Pi runtime check.
 
 `gentle-shell uninstall <source>` stays Pi's own alias for `remove`. Details,
 refusals and exit codes: [Removing Gentle Shell](gentle-shell-uninstall.md).
-
-### `desktop` subcommand
-
-`gentle-shell desktop` installs and opens Gentle Shell Desktop: Herdr app
-(0.1.15 or newer, unchanged; a missing or older one gets the pinned 0.1.15,
-checked against its SHA-256) with the package's `herdr/` mods, layout and
-shortcuts. It prints its plan and asks first (`--yes` skips the question);
-`--no-open` installs only, `--status` reports, `--uninstall` removes only what
-it installed and puts back what was there before. Like `upgrade`, it runs before
-any Pi runtime check, and `gentle-shell upgrade` refreshes it when it was
-installed. Guide: [Gentle Shell Desktop](gentle-shell-desktop.md).
 
 ### First run in an isolated or custom home
 
@@ -1218,6 +1206,18 @@ Config shape (per agent):
 
 Legacy string entries are still accepted and treated as `model`-only config.
 
+A bare `repo:` or `repository:` label with an unquoted absolute path followed by additional words may be a reference or a path containing spaces. An ambiguous label after a comma in ordinary prose is treated as a reference; explicit destinations in later clauses are still checked. If a standalone label differs from the current root, an interactive parent asks before treating it as a reference and running here. The parent rechecks the effective workspace root and confirmed directory before launch, including after a queue wait. Without confirmation, the launch requires an explicit selector. Quote paths containing spaces when indicating a destination. Use `workspace_root` for a linked worktree or `repository_root` for another repository; prose never grants access.
+
+Workspace directives are checked at the start of a line and after a comma, a semicolon, or `.`, `!`, `?` followed by whitespace. Complete quoted examples protect their internal separators. Single quotes (which can also be apostrophes) and standalone double quotes (surrounded by spaces or at line start before a space) can quote a comma-separated example, but cannot span a semicolon or sentence boundary. For multi-sentence examples, use backticks or double quotes with no leading space inside. Put actual destinations on their own line, outside examples. These rules do not split a quoted destination path.
+
+If the confirmed directory is still outside Git, only agents explicitly limited to `read`, `grep`, `find` and/or `ls` can use this confirmation. This excludes default tool sets, shell access, CodeMode and custom tools, including the bundled explorer with CodeMode. An ambiguous label cannot start writer repository preparation. Remove the label to use the normal local launch, or select an existing Git workspace. The parent does not grant access to a repository discovered later.
+
+If Git appears in the same directory during initial confirmation, the parent asks separately before using that repository. A different root or a change in directory or Git metadata identity requires a retry. Older versions can read results saved with workspace confirmation but cannot continue those tasks because they cannot validate the binding.
+
+Tasks launched by confirmation retain a workspace fingerprint in task history. Continuing them requires the same parent session and workspace identity. If either changes, start a fresh task instead. The fingerprint does not grant access to a new repository.
+
+Finish confirmed continuations before downgrading. If an older version reconciles an interrupted continuation, it can discard the resume reference for that task ID even after you upgrade again. Use a retained predecessor from the same session and workspace if available, or start a fresh task.
+
 ## Subagent tool overlay
 
 Subagent tool allowlists ship inside the package-owned agent files, but a user or extension can add or remove tools without editing those files — the same way model routing is kept outside the agent definition. The overlay is applied at load and never written back to the agent file, so the file stays package-owned and keeps receiving upgrades.
@@ -1270,7 +1270,7 @@ The file operations are subcommands:
 | `/gentle:profiles import`            | Import the profile in `~/.pi/gentle-ai/profiles.export.json`, asking before it replaces one with the same name. |
 | `/gentle:profiles publish <name>`    | Publish the shared repository declaration at `<worktree-root>/.pi/gentle-ai/profile.json` so the whole team starts from that profile; run it again to remove the declaration. |
 
-The binding made by **Use in this session** writes no shared routing: not `models.json`, Pi's global `settings.json`, agent frontmatter, `subagents.json`, or repository pins. When the table has unsaved routing edits, Use binds that edited copy to this session as a private snapshot and writes nothing to `profiles.json`: every other session keeps the saved profile, the table keeps the edits unsaved, and **Save** is what keeps them in the profile. A changed orchestrator mode or Controlled Engineering option is still saved to the profile before the bind, and the screen says so; with no pending edits nothing is written at all. Other open sessions keep their own bindings and live orchestrators. The session binding overrides pins and global routing as a complete snapshot, including reviewer routing; omitted roles do not fall back to another profile. The selection is appended to the session file as its own record, so start, resume, reload, fork and tree navigation restore it from the current branch without selecting it again. Re-selecting re-copies the profile definition from `profiles.json`; later edits to `subagents.json` or agent frontmatter never reach a bound session, in that session or through a re-selection.
+The binding made by **Use in this session** writes no shared routing: not `models.json`, Pi's global `settings.json`, agent frontmatter, `subagents.json`, or repository pins. When the table has unsaved routing edits, Use binds that edited copy to this session as a private snapshot and writes nothing to `profiles.json`: every other session keeps the saved profile, the table keeps the edits unsaved, and **Save** is what keeps them in the profile. A changed orchestrator mode or Controlled Engineering option is still saved to the profile before the bind, and the screen says so; with no pending edits nothing is written at all. Other open sessions keep their own bindings and live orchestrators. The session binding overrides pins and global routing as a complete snapshot, including reviewer routing; omitted roles do not fall back to another profile. When the profile sets no agent models at all, the notice says so: each agent uses the model in its own definition, or else the default model. The selection is appended to the session file as its own record, so start, resume, reload, fork and tree navigation restore it from the current branch without selecting it again. Re-selecting re-copies the profile definition from `profiles.json`; later edits to `subagents.json` or agent frontmatter never reach a bound session, in that session or through a re-selection.
 
 | Outcome | What happens |
 | --- | --- |
@@ -1723,7 +1723,6 @@ To opt out:
 | `docs/skill-style-guide.md`    | Normative style guide used by the packaged skill creation/improvement skills.                              |
 | `docs/native-authority-architecture.md` | Post-U8 ownership boundary, reproducible slimming metrics, Windows evidence, exact #191 seam, and the `review-integration/v1`→`v2` migration status, including the "compact-v2" naming disambiguation.     |
 | `docs/review-integration.md`   | Negotiated provider/consumer contract and the current Gentle Pi adoption boundary.                         |
-| `herdr/`                       | Gentle Shell Desktop for Herdr app: the `gentle-*` mods, the `gentle-shell` layout, `keys.json` shortcuts, the gallery brief `RECIPE.md` and `preview.png`. Installed by `gentle-shell desktop` ([guide](gentle-shell-desktop.md)). |
 
 ## Development
 

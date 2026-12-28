@@ -1989,7 +1989,12 @@ function headlessDeliveryNote(hostMode: string | undefined): string {
 const GIT_GLOBAL_FLAGS_SRC = String.raw`(?:\s+--?\S+(?:\s+[^-\s]\S*)?)*\s+`;
 const GIT_PUSH_RE = new RegExp(String.raw`\bgit${GIT_GLOBAL_FLAGS_SRC}(push)\b`);
 
+// S36: trusting a machine lets its agents wake this one's, so only the person does it. Denied in every mode, like the rest below.
+// Launcher options (`--home x`, quoted or not) may stand before `intercom`.
+const INTERCOM_TRUST_RE = /\bgentle-shell(?:@[\w.^~-]+)?(?:\.mjs)?["']?(?:(?:\s|\\\n)+-(?:[^\s;|&"'\\]|\\(?!\n)|"[^"]*"|'[^']*')*(?:(?:\s|\\\n)+(?:[^\s;|&"'\\-]|\\(?!\n)|"[^"]*"|'[^']*')(?:[^\s;|&"'\\]|\\(?!\n)|"[^"]*"|'[^']*')*)?)*(?:\s|\\\n)+["']?intercom["']?(?:\s|\\\n)+["']?trust\b/;
+
 const DENIED_BASH_PATTERNS: RegExp[] = [
+	INTERCOM_TRUST_RE,
 	// Block rm -rf targeting /, ~ or ~/subdir, $HOME or $HOME/subdir, .. or .
 	/\brm\s+-rf\s+(?:\/(?:\s|$)|~(?:\/|\s|$)|[$]HOME(?:\/|\s|$)|\.\.?(?:\s|$))/,
 	/\bgit\s+reset\s+--hard\b/,
@@ -2060,7 +2065,7 @@ const GUARDED_KEY_PATTERNS: Record<GuardedCommandKey, RegExp> = {
 	npmPublish: /\bnpm\s+(publish)\b/,
 	piRemove: /\bpi\s+(remove)\b/,
 	// #3664: issuing, storing or revoking LAN credentials and opening a listener.
-	intercomCredential: /\bgentle-shell(?:@[\w.^~-]+)?(?:\.mjs)?["']?(?:\s|\\\n)+["']?intercom["']?(?:\s|\\\n)+["']?(pair|link|unlink|revoke|serve)\b/,
+	intercomCredential: /\bgentle-shell(?:@[\w.^~-]+)?(?:\.mjs)?["']?(?:\s|\\\n)+["']?intercom["']?(?:\s|\\\n)+["']?(pair|link|unlink|revoke|serve|untrust)\b/,
 };
 
 const AUTONOMOUS_DEFAULT_ACTIONS: Record<GuardedCommandKey, GuardAction> = {
@@ -2078,7 +2083,7 @@ const GUARDED_COMMAND_LABELS: Record<GuardedCommandKey, string> = {
 	gitBranchDeleteForce: "forced git branch deletion",
 	npmPublish: "npm publish",
 	piRemove: "pi remove",
-	intercomCredential: "gentle-shell intercom pair/link/unlink/revoke/serve",
+	intercomCredential: "gentle-shell intercom pair/link/unlink/revoke/serve/untrust",
 };
 
 // A guarded push grant is the operation plus its option variant; operands stay
@@ -2470,7 +2475,7 @@ function normalizePolicyPath(value: string): string {
 	return value.trim().replace(/^~(?=[/\\]|$)/, homedir()).replace(/\\/g, "/").toLowerCase();
 }
 
-// Gentle Shell Desktop (odd/tasks/herdr-desktop.md T7): the inbox, outbox and
+// Desktop feed: the inbox, outbox and
 // snapshots under `<agentDir>/desktop/` are the human's channel into a live
 // session; the agent never writes an action there. Only the real folders are
 // guarded, never a project folder that happens to be named `agent/desktop`:
@@ -3126,6 +3131,12 @@ async function requestToolConfirmation(
 	}
 }
 
+/** What a hard-denied command answers: the trust refusal names who can do it, every other one asks for a safer plan. */
+function deniedCommandReason(command: string, kind: string): string {
+	if (INTERCOM_TRUST_RE.test(command)) return "Only the user can trust a linked machine: ask them to run `gentle-shell intercom trust <name>` in their own terminal, or to turn it on in the app.";
+	return `Gentle AI safety policy blocked a ${kind} shell command. Ask the user for an explicit safer plan.`;
+}
+
 async function confirmCommand(
 	command: string,
 	ctx: ExtensionContext,
@@ -3141,7 +3152,7 @@ async function confirmCommand(
 		if (evaluateSuperYoloCommand(command) === "block") {
 			return {
 				block: true,
-				reason: "Gentle AI safety policy blocked a catastrophic destructive shell command. Ask the user for an explicit safer plan.",
+				reason: deniedCommandReason(command, "catastrophic destructive"),
 			};
 		}
 		return autoGate?.();
@@ -3161,8 +3172,7 @@ async function confirmCommand(
 	if (classification === "block") {
 		return {
 			block: true,
-			reason:
-				"Gentle AI safety policy blocked a destructive shell command. Ask the user for an explicit safer plan.",
+			reason: deniedCommandReason(command, "destructive"),
 		};
 	}
 
@@ -6928,13 +6938,17 @@ async function runProfilesPanelAction(
 				if (orchestrator?.model === undefined && current()) live.events?.emit(PROFILE_TIER_EVENT, { sessionId, tier: undefined });
 				if (current()) {
 					const persistence = outcome.status === "persisted" ? "persisted in this session" : "not yet persisted; active only until detach or disk corroboration";
+					// The snapshot replaces every inherited route, so an empty one is said out loud (gentle-shell#2304).
+					const routesNote = Object.keys(snapshot.modelProfiles).some((name) => !isProfileOrchestratorKey(name))
+						? ""
+						: " This profile sets no agent models: each agent uses the model in its own definition, or else the default model.";
 					report.status = edited
-						? `This session now uses an edited snapshot of "${snapshot.name}" (${persistence}). The saved ${report.workflowSaved ? "routing" : "profile"} was not changed.${liveNote.replace(/\n/g, " ")}`
-						: `This session now uses "${snapshot.name}" (${persistence}). Nothing shared was written.${liveNote.replace(/\n/g, " ")}`;
+						? `This session now uses an edited snapshot of "${snapshot.name}" (${persistence}). The saved ${report.workflowSaved ? "routing" : "profile"} was not changed.${routesNote}${liveNote.replace(/\n/g, " ")}`
+						: `This session now uses "${snapshot.name}" (${persistence}). Nothing shared was written.${routesNote}${liveNote.replace(/\n/g, " ")}`;
 					ctx.ui.notify(
 						edited
-							? `el Gentleman bound an edited snapshot of "${snapshot.name}" to this session — its tab shows ◉; ${persistence}. Subagents and reviewers use this session's edited copy. The saved ${report.workflowSaved ? "routing" : "profile"} and shared defaults were not written: Save keeps edits in "${snapshot.name}", Make default writes shared routing.${liveNote}`
-							: `el Gentleman bound profile "${snapshot.name}" to this session — its tab shows ◉; ${persistence}. Subagents and reviewers use this session's routing snapshot. Shared defaults were not written: the global routing, pins, and materialized stores are untouched. Make default writes them.${liveNote}`,
+							? `el Gentleman bound an edited snapshot of "${snapshot.name}" to this session — its tab shows ◉; ${persistence}. Subagents and reviewers use this session's edited copy. The saved ${report.workflowSaved ? "routing" : "profile"} and shared defaults were not written: Save keeps edits in "${snapshot.name}", Make default writes shared routing.${routesNote}${liveNote}`
+							: `el Gentleman bound profile "${snapshot.name}" to this session — its tab shows ◉; ${persistence}. Subagents and reviewers use this session's routing snapshot. Shared defaults were not written: the global routing, pins, and materialized stores are untouched. Make default writes them.${routesNote}${liveNote}`,
 						"info",
 					);
 				}
